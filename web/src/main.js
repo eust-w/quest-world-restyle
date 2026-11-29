@@ -51,8 +51,8 @@ let canScan = false;
 const STATUS = {
   generating: (s) => `AI 生成中 ${s.done}/${s.total}`,
   ai: () => 'AI 贴图已就绪',
-  offline: () => '未连接 Stable Diffusion · 使用程序化贴图',
-  error: (s) => `SD 出错：${s.message}`,
+  offline: () => '未连接 AI 后端 · 使用程序化贴图',
+  error: (s) => `AI 出错：${s.message}`,
 };
 
 const skin = new Skin(renderer, (s) => {

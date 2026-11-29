@@ -84,6 +84,16 @@ export const startFakeComfy = (port = 0) => {
   });
 };
 
+export const startFakeImagesApi = (port = 0) => serve(port, async (req, url, json, res, calls) => {
+  if (url.pathname === '/v1/images/generations' && req.method === 'POST') {
+    const b = await body(req);
+    calls.push({ ...b, authorization: req.headers.authorization });
+    if (req.headers.authorization !== 'Bearer test-key') return res.writeHead(401).end('bad key');
+    return json({ data: [{ b64_json: fakePng(b.prompt).toString('base64') }] });
+  }
+  return false;
+});
+
 if (import.meta.main) {
   const { url } = await startFakeA1111(7860);
   console.log(`Fake A1111 listening on ${url}`);

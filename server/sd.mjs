@@ -1,7 +1,11 @@
-// Local Stable Diffusion adapters. Both return { png: Buffer, tileable: boolean }.
+// Texture generation backends. Each returns { png: Buffer, tileable: boolean }
+// (`png` may hold JPEG/WebP bytes from the cloud API; the server sniffs the type).
 //   a1111   — AUTOMATIC1111 / Forge / SD.Next  (default http://127.0.0.1:7860, start with --api)
 //   comfyui — ComfyUI                           (default http://127.0.0.1:8188)
-// Config: SD_URL, SD_BACKEND (a1111|comfyui), SD_MODEL, SD_STEPS, SD_SIZE, SD_CFG.
+//   api     — any OpenAI-compatible images API  (POST {IMAGE_API_URL}/images/generations)
+// Config: SD_URL, SD_BACKEND (a1111|comfyui|api), SD_MODEL, SD_STEPS, SD_SIZE, SD_CFG,
+//         IMAGE_API_KEY, IMAGE_API_URL, IMAGE_API_MODEL, IMAGE_API_SIZE.
+// With no SD_BACKEND set, a local backend wins; the API is used when only a key is present.
 
 const env = process.env;
 export const config = {
@@ -11,6 +15,12 @@ export const config = {
   steps: Number(env.SD_STEPS ?? 20),
   size: Number(env.SD_SIZE ?? 512),
   cfg: Number(env.SD_CFG ?? 7),
+  api: {
+    key: env.IMAGE_API_KEY || env.OPENAI_API_KEY,
+    url: (env.IMAGE_API_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+    model: env.IMAGE_API_MODEL || 'gpt-image-1',
+    size: env.IMAGE_API_SIZE || '1024x1024',
+  },
 };
 
 const DEFAULT_URLS = { a1111: 'http://127.0.0.1:7860', comfyui: 'http://127.0.0.1:8188' };
@@ -30,10 +40,15 @@ let cached = { at: 0, value: null };
 /** Find a reachable backend. Returns { kind, url } or null. Cached for 10 s. */
 export async function detect(force = false) {
   if (!force && Date.now() - cached.at < 10_000) return cached.value;
-  const kinds = config.backend ? [config.backend] : ['a1111', 'comfyui'];
+  const kinds = config.backend ? [config.backend] : ['a1111', 'comfyui', 'api'];
   let value = null;
   for (const kind of kinds) {
-    if (!PROBES[kind]) throw new Error(`Unknown SD_BACKEND "${kind}" (use a1111 or comfyui)`);
+    if (kind === 'api') {
+      // Not probed (a probe could cost money): available whenever a key is configured.
+      if (config.api.key) value = { kind, url: config.api.url };
+      continue;
+    }
+    if (!PROBES[kind]) throw new Error(`Unknown SD_BACKEND "${kind}" (use a1111, comfyui or api)`);
     const url = config.url ?? DEFAULT_URLS[kind];
     if (await ok(url + PROBES[kind])) {
       value = { kind, url };
@@ -113,7 +128,27 @@ async function comfyui({ url }, { prompt, negative, seed }) {
   throw new Error('ComfyUI generation timed out');
 }
 
-const ADAPTERS = { a1111, comfyui };
+async function api({ url }, { prompt, negative }) {
+  const { key, model, size } = config.api;
+  const out = await json(`${url}/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    // No negative-prompt field in this API, so it is folded into the prompt.
+    body: JSON.stringify({ model, prompt: `${prompt}. Avoid: ${negative}.`, size, n: 1 }),
+    signal: AbortSignal.timeout(180_000),
+  });
+  const item = out.data?.[0];
+  let png;
+  if (item?.b64_json) png = Buffer.from(item.b64_json, 'base64');
+  else if (item?.url) {
+    const r = await fetch(item.url, { signal: AbortSignal.timeout(60_000) });
+    if (!r.ok) throw new Error(`image download -> HTTP ${r.status}`);
+    png = Buffer.from(await r.arrayBuffer());
+  } else throw new Error('image API returned no image');
+  return { png, tileable: false }; // the client mirrors the texture to hide seams
+}
+
+const ADAPTERS = { a1111, comfyui, api };
 
 export function generate(backend, request) {
   return ADAPTERS[backend.kind](backend, request);

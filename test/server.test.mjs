@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startFakeA1111, startFakeComfy } from '../tools/fake-sd.mjs';
+import { startFakeA1111, startFakeComfy, startFakeImagesApi } from '../tools/fake-sd.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 let nextPort = 18080 + (process.pid % 500) * 4;
@@ -15,7 +15,7 @@ async function boot(t, env) {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'restyle-cache-'));
   const child = spawn(process.execPath, ['server/index.mjs'], {
     cwd: ROOT, stdio: 'ignore',
-    env: { ...process.env, PORT: port, HTTPS_PORT: port + 1, CACHE_DIR: cache, ...env },
+    env: { ...process.env, IMAGE_API_KEY: '', OPENAI_API_KEY: '', PORT: port, HTTPS_PORT: port + 1, CACHE_DIR: cache, ...env },
   });
   t.after(() => {
     child.kill();
@@ -80,6 +80,27 @@ test('ComfyUI: runs the workflow and marks the result non-tileable', async (t) =
   assert.equal(res.headers.get('x-tileable'), '0');
   assert.ok(isPng(Buffer.from(await res.arrayBuffer())));
   assert.equal(fake.calls[0].prompt['4'].inputs.ckpt_name, 'fake.safetensors');
+});
+
+test('cloud API: used when only a key is configured; key errors surface as 502', async (t) => {
+  const fake = await startFakeImagesApi();
+  t.after(() => fake.server.closeAllConnections() || fake.server.close());
+  const env = { SD_URL: 'http://127.0.0.1:9', IMAGE_API_URL: `${fake.url}/v1`, IMAGE_API_MODEL: 'some-model' };
+
+  const base = await boot(t, { ...env, IMAGE_API_KEY: 'test-key' });
+  assert.equal((await (await fetch(`${base}/api/info`)).json()).backend, 'api');
+  const res = await fetch(`${base}/api/texture?style=ice&surface=wall`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-tileable'), '0');
+  assert.equal(res.headers.get('content-type'), 'image/png');
+  assert.ok(isPng(Buffer.from(await res.arrayBuffer())));
+  assert.equal(fake.calls[0].model, 'some-model');
+  assert.match(fake.calls[0].prompt, /ice cave.*wall surface.*Avoid: text/);
+
+  const bad = await boot(t, { ...env, IMAGE_API_KEY: 'wrong' });
+  const err = await fetch(`${bad}/api/texture?style=ice&surface=wall`);
+  assert.equal(err.status, 502);
+  assert.doesNotMatch(await err.text(), /wrong/, 'the key must not leak into errors');
 });
 
 test('no backend: 503 so the client keeps its procedural textures', async (t) => {

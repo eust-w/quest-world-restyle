@@ -10,7 +10,7 @@
 ## 工作原理
 
 ```
-Quest 浏览器 (WebXR)                         电脑 (Node 服务器)                本地 Stable Diffusion
+Quest 浏览器 (WebXR)                         电脑 (Node 服务器)                本地 SD 或云端 API   
 ┌───────────────────────────┐   HTTPS    ┌──────────────────────────┐  HTTP  ┌──────────────────┐
 │ 透视画面                    │◄─────────►│ 静态页面                   │◄──────►│ A1111 / Forge     │
 │ + 系统房间数据 (墙/地/家具)  │  贴图 PNG  │ /api/texture  生成 + 缓存   │ 文生图  │ 或 ComfyUI        │
@@ -20,7 +20,7 @@ Quest 浏览器 (WebXR)                         电脑 (Node 服务器)         
 
 1. **几何**：WebXR `plane-detection` / `mesh-detection` 读取头显「空间设置」里的房间（墙、地板、天花板、桌子、沙发、门、窗），生成与现实对齐的网格。
 2. **皮肤**：每种表面（墙 / 地 / 顶 / 家具）一张可平铺贴图，UV 以米为单位，贴图在现实中的尺寸固定。
-3. **AI**：服务器把「风格提示词 + 表面类型」发给本地 Stable Diffusion 生成贴图并缓存到 `.cache/`。生成期间先显示程序化占位贴图，生成好后逐张替换。
+3. **AI**：服务器把「风格提示词 + 表面类型」发给本地 Stable Diffusion 或云端图像 API 生成贴图并缓存到 `.cache/`。生成期间先显示程序化占位贴图，生成好后逐张替换。
 4. **门窗**：门窗区域渲染成透明洞，露出真实画面（可关）。
 
 > Quest 2 不向应用开放相机画面，所以这里做的是「给真实表面套 AI 皮」，不是逐像素重绘视频。
@@ -52,25 +52,37 @@ Quest 2 没有自动房间扫描，需要先手动录入房间：
 | 侧握键 | 呼出 / 收起面板（呼出时出现在正前方） |
 | 电脑网页 | 输入自定义提示词（如 `underwater coral reef`），头显内实时同步 |
 
-## 接入本地 Stable Diffusion
+## 接入 AI 贴图后端
 
-服务器启动时和每次生成前会自动探测，无需重启：
+本地 Stable Diffusion 和云端 API 都支持。每次生成前自动探测，无需重启：
+**本地 SD 在运行就用本地；否则若配置了 API 密钥就用云端 API；都没有则退回程序化贴图。**
 
 | 后端 | 默认地址 | 说明 |
 | --- | --- | --- |
-| AUTOMATIC1111 / Forge / SD.Next | `http://127.0.0.1:7860` | 启动时需加 `--api`。使用原生 `tiling` 生成无缝贴图（推荐） |
-| ComfyUI | `http://127.0.0.1:8188` | 用内置的基础文生图工作流；核心节点不支持无缝平铺，客户端改用镜像平铺消除接缝 |
+| AUTOMATIC1111 / Forge / SD.Next | `http://127.0.0.1:7860` | 启动时需加 `--api`。使用原生 `tiling` 生成无缝贴图 |
+| ComfyUI | `http://127.0.0.1:8188` | 用内置的基础文生图工作流；客户端用镜像平铺消除接缝 |
+| 云端 API (`api`) | `https://api.openai.com/v1` | 任何 OpenAI 兼容的 `POST /images/generations` 接口；客户端用镜像平铺消除接缝 |
 
-没有可用后端时，自动退回程序化贴图，功能照常可用。
+### 用云端 API
 
-环境变量：
+```bash
+cp .env.example .env   # 填入 IMAGE_API_KEY，npm start 会自动读取
+```
+
+换成其他兼容服务时改 `IMAGE_API_URL` 和 `IMAGE_API_MODEL`。
+发给云端的只有文字提示词，不含任何相机画面或房间数据。每个风格生成 4 张图（墙 / 地 / 顶 / 家具），结果会缓存，重复切换不再计费。
+
+### 环境变量
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `SD_URL` | 见上表 | SD 服务地址 |
-| `SD_BACKEND` | 自动探测 | `a1111` 或 `comfyui` |
-| `SD_MODEL` | 后端当前 / 第一个模型 | 检查点名称 |
-| `SD_SIZE` / `SD_STEPS` / `SD_CFG` | `512` / `20` / `7` | 生成参数（SDXL 模型建议 `SD_SIZE=1024`） |
+| `IMAGE_API_KEY` | 无（也读 `OPENAI_API_KEY`） | 云端 API 密钥 |
+| `IMAGE_API_URL` | `https://api.openai.com/v1` | 云端 API 基地址 |
+| `IMAGE_API_MODEL` / `IMAGE_API_SIZE` | `gpt-image-1` / `1024x1024` | 云端模型与尺寸 |
+| `SD_BACKEND` | 自动探测 | 强制指定：`a1111`、`comfyui` 或 `api` |
+| `SD_URL` | 见上表 | 本地 SD 服务地址 |
+| `SD_MODEL` | 后端当前 / 第一个模型 | 本地检查点名称 |
+| `SD_SIZE` / `SD_STEPS` / `SD_CFG` | `512` / `20` / `7` | 本地生成参数（SDXL 建议 `SD_SIZE=1024`） |
 | `PORT` / `HTTPS_PORT` | `8080` / `8443` | 服务端口 |
 
 想重新生成某个风格：面板点「换一版」，或删除 `.cache/`。
@@ -80,7 +92,7 @@ Quest 2 没有自动房间扫描，需要先手动录入房间：
 | 路径 | 内容 |
 | --- | --- |
 | [server/index.mjs](server/index.mjs) | HTTP/HTTPS 服务、贴图生成队列与缓存、多端状态同步（SSE） |
-| [server/sd.mjs](server/sd.mjs) | Stable Diffusion 适配器（A1111、ComfyUI） |
+| [server/sd.mjs](server/sd.mjs) | 贴图生成适配器（A1111、ComfyUI、云端 API） |
 | [server/styles.mjs](server/styles.mjs) | 风格预设与提示词模板 —— 在这里加新风格 |
 | [web/src/main.js](web/src/main.js) | 入口：渲染循环、WebXR 会话、页面 UI |
 | [web/src/surfaces.js](web/src/surfaces.js) | 房间表面 → 网格（XR 平面 / 网格、桌面模拟房间） |
@@ -98,7 +110,7 @@ npm test          # 服务端测试（用假 SD 服务）
 ## 验证状态
 
 - ✅ 桌面预览、风格切换、门窗开洞、多端同步、贴图生成与缓存（对假 SD 服务）
-- ⚠️ **尚未在 Quest 真机上运行过**；A1111 / ComfyUI 适配器只对照模拟接口测试过，未接真实模型
+- ⚠️ **尚未在 Quest 真机上运行过**；A1111 / ComfyUI / 云端 API 适配器只对照模拟接口测试过，未接真实模型或真实服务
 
 ## 路线图
 

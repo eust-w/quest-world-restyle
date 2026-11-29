@@ -5,7 +5,7 @@
   "type": "module",
   "description": "AI reality restyling for Meta Quest (WebXR)",
   "scripts": {
-    "start": "node server/index.mjs",
+    "start": "node --env-file-if-exists=.env server/index.mjs",
     "test": "node --test test/*.test.mjs",
     "fake-sd": "node tools/fake-sd.mjs"
   },

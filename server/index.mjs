@@ -61,7 +61,7 @@ async function texture(query) {
   const variant = Number.parseInt(query.get('variant') ?? '0', 10) || 0;
 
   const prompt = buildPrompt(stylePrompt, surface);
-  const key = crypto.createHash('sha1').update(`${prompt}|${variant}|${sd.config.size}`).digest('hex');
+  const key = crypto.createHash('sha1').update(`${prompt}|${variant}|${sd.config.size}|${sd.config.backend ?? ''}`).digest('hex');
   const file = path.join(CACHE, `${key}.png`);
   const meta = path.join(CACHE, `${key}.json`);
 
@@ -71,7 +71,7 @@ async function texture(query) {
   } catch { /* not cached */ }
 
   const backend = await sd.detect();
-  if (!backend) return { status: 503, error: 'no Stable Diffusion backend reachable' };
+  if (!backend) return { status: 503, error: 'no image backend reachable' };
 
   if (!inflight.has(key)) {
     const seed = Number.parseInt(key.slice(0, 8), 16); // deterministic per prompt+variant
@@ -93,6 +93,12 @@ async function texture(query) {
     console.error(`[sd] ${err.message}`);
     return { status: 502, error: err.message };
   }
+}
+
+function imageMime(buf) {
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+  if (buf.subarray(8, 12).toString() === 'WEBP') return 'image/webp';
+  return 'image/png';
 }
 
 // ----------------------------------------------------------------------- http
@@ -142,7 +148,7 @@ async function api(req, res, url) {
   if (route === 'GET /api/texture') {
     const out = await texture(url.searchParams);
     if (out.status !== 200) return send(res, out.status, { error: out.error });
-    return send(res, 200, out.png, { 'content-type': 'image/png', 'x-tileable': out.tileable ? '1' : '0' });
+    return send(res, 200, out.png, { 'content-type': imageMime(out.png), 'x-tileable': out.tileable ? '1' : '0' });
   }
   send(res, 404, { error: 'not found' });
 }
@@ -212,5 +218,5 @@ try {
   console.warn(`HTTPS disabled (${err.message}). The Quest needs HTTPS; install openssl or use a tunnel.`);
 }
 sd.detect().then((b) => console.log(b
-  ? `Stable Diffusion: ${b.kind} at ${b.url}`
-  : 'Stable Diffusion: not reachable — clients fall back to procedural textures (retrying on demand).'));
+  ? `AI textures: ${b.kind} at ${b.url}`
+  : 'AI textures: no local Stable Diffusion and no IMAGE_API_KEY — clients fall back to procedural textures.'));
