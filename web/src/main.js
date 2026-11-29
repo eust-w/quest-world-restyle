@@ -200,10 +200,83 @@ scene.add(panel.mesh);
 const manual = new ManualRoom((event) => {
   skin.group.visible = true;
   if (session) panel.placeInFrontOf(camera);
-  if (event === 'done') report(`manual room: ${manual.corners.length} corners, height ${manual.height.toFixed(2)} m`);
+  if (event === 'done') {
+    report(`manual room: ${manual.corners.length} corners, height ${manual.height.toFixed(2)} m`);
+    anchorPending = true; // anchors can only be created inside a frame callback
+  }
+  if (event === 'cleared') forgetRoom();
   refreshUi();
 });
 scene.add(manual.group);
+
+// ---- Keeping the marked room across sessions.
+// 'local-floor' coordinates are only meaningful within one session (the origin
+// moves on recenter and between sessions), so the room is tied to a persistent
+// spatial anchor created at the origin it was marked in. The outline is stored in
+// localStorage relative to that anchor; next session the headset restores the
+// anchor wherever that spot now is, and the room is placed through its pose.
+// Uses Meta's persistent-anchor extension; without it the room lasts one session.
+const ROOM_KEY = 'restyle.manualRoom';
+let roomAnchor = null;
+let anchorPending = false;
+const anchorMatrix = new THREE.Matrix4(), surfaceMatrix = new THREE.Matrix4();
+
+async function persistRoom(frame, refSpace) {
+  try {
+    if (!frame.createAnchor) return report('room not saved: anchors unavailable');
+    const outline = manual.corners.map((c) => [c.x, c.z]);
+    const height = manual.height;
+    const anchor = await frame.createAnchor(new XRRigidTransform(), refSpace);
+    roomAnchor = anchor;
+    if (!anchor.requestPersistentHandle) return report('room not saved: persistent anchors unavailable');
+    const uuid = await anchor.requestPersistentHandle();
+    localStorage.setItem(ROOM_KEY, JSON.stringify({ uuid, outline, height }));
+    report('manual room saved with a persistent anchor');
+  } catch (err) {
+    report(`room not saved: ${err.message}`);
+  }
+}
+
+async function restoreRoom(xrSession) {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(ROOM_KEY));
+  } catch { /* corrupt entry: treated as absent */ }
+  if (!saved || !xrSession.restorePersistentAnchor) return;
+  try {
+    const anchor = await xrSession.restorePersistentAnchor(saved.uuid);
+    if (session !== xrSession || manual.room || manual.active) return; // left, or already re-marked
+    roomAnchor = anchor;
+    manual.load(saved.outline, saved.height);
+    report(`manual room restored: ${saved.outline.length} corners`);
+    refreshUi();
+  } catch (err) {
+    localStorage.removeItem(ROOM_KEY); // the headset no longer knows this anchor (e.g. room data was reset)
+    report(`saved room dropped: ${err.message}`);
+  }
+}
+
+function forgetRoom() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ROOM_KEY));
+    if (saved && session?.deletePersistentAnchor) session.deletePersistentAnchor(saved.uuid).catch(() => {});
+  } catch { /* nothing usable stored */ }
+  localStorage.removeItem(ROOM_KEY);
+  roomAnchor?.delete?.();
+  roomAnchor = null;
+  anchorPending = false;
+}
+
+/** The marked room for this frame, moved to wherever its anchor is now. */
+function manualSurfaces(frame, refSpace) {
+  if (!manual.room) return null;
+  const pose = roomAnchor && frame.getPose(roomAnchor.anchorSpace, refSpace);
+  if (!pose) return manual.room;
+  anchorMatrix.fromArray(pose.transform.matrix);
+  return manual.room.map((s) => ({
+    ...s, matrix: surfaceMatrix.fromArray(s.matrix).premultiply(anchorMatrix).toArray(),
+  }));
+}
 
 const raycaster = new THREE.Raycaster();
 function rayOf(controller) {
@@ -249,7 +322,7 @@ async function enterAR() {
   try {
     session = await navigator.xr.requestSession('immersive-ar', {
       requiredFeatures: ['local-floor'],
-      optionalFeatures: ['plane-detection', 'mesh-detection', 'hand-tracking'],
+      optionalFeatures: ['plane-detection', 'mesh-detection', 'hand-tracking', 'anchors'],
     });
   } catch (err) {
     $('xr-note').textContent = `无法进入 AR：${err.message}`;
@@ -271,7 +344,9 @@ async function enterAR() {
     report('session ended');
     diag = '';
     if (manual.active) manual.cancel();
-    manual.room = null; // marked in this session's coordinates, which do not persist
+    manual.room = null; // this session's coordinates are gone; restoreRoom() brings it back via its anchor
+    roomAnchor = null;
+    anchorPending = false;
     session = null;
     canScan = false;
     panel.mesh.visible = false;
@@ -280,6 +355,7 @@ async function enterAR() {
     resize();
   });
   await renderer.xr.setSession(session);
+  restoreRoom(session);
   refreshUi();
 }
 
@@ -303,9 +379,14 @@ function describe(surfaces) {
 }
 
 function xrFrame(frame) {
-  const detected = xrSurfaces(frame, renderer.xr.getReferenceSpace());
+  const refSpace = renderer.xr.getReferenceSpace();
+  const detected = xrSurfaces(frame, refSpace);
+  if (anchorPending) {
+    anchorPending = false;
+    persistRoom(frame, refSpace);
+  }
   // A hand-marked room overrides the system's planes until it is cleared.
-  const surfaces = manual.room ?? detected;
+  const surfaces = manualSurfaces(frame, refSpace) ?? detected;
   manual.update(camera, controllers.filter((c) => c.visible).map((c) => rayOf(c).clone()));
   // No room data (Space Setup not done, or permission denied): skin at least the
   // floor, and after a grace period offer to launch the system room scan.
@@ -371,7 +452,7 @@ async function boot() {
 }
 // Handles for the scripted simulation (tools/simulate.mjs).
 if (emulator) {
-  window.__sim = { device: emulator, THREE, skin, panel, manual, camera, controllers, getState: () => state, getSession: () => session };
+  window.__sim = { device: emulator, THREE, skin, panel, manual, camera, controllers, getState: () => state, getSession: () => session, getRoomAnchor: () => roomAnchor };
 }
 
 boot().catch((err) => {

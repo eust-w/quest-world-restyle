@@ -100,6 +100,15 @@ export class ManualRoom {
     this.onChange('cleared');
   }
 
+  /** Adopt a previously saved outline ([[x, z], ...]) without marking again. */
+  load(outline, height) {
+    this.corners = outline.map(([x, z]) => new THREE.Vector3(x, 0, z));
+    this.height = height;
+    this.room = roomSurfaces(this.corners, height);
+    this.phase = 'idle';
+    this.group.visible = false;
+  }
+
   /** What a ray is pointing at in the current phase, or null. */
   #aimOf(ray) {
     const { origin: o, direction: d } = ray;

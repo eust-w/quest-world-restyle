@@ -157,6 +157,7 @@ function installDriver() {
       openingsAreHoles: openings.length > 0 && openings.every((e) => e.mesh.material === s.skin.hole),
       manual: { phase: s.manual.phase, corners: s.manual.corners.length, height: s.manual.height, surfaces: s.manual.room?.length ?? 0 },
       focused: document.activeElement?.id ?? null,
+      roomSaved: localStorage.getItem('restyle.manualRoom') !== null, roomAnchored: Boolean(s.getRoomAnchor()),
       inputs: [...(s.getSession()?.inputSources ?? [])].map((i) => `${i.handedness} ${i.hand ? 'hand' : 'controller'}`),
       // Mean brightness (0-255) of each kind's current texture: catches blank textures.
       luma: Object.fromEntries(Object.entries(s.skin.materials).map(([kind, mat]) => {
@@ -404,11 +405,54 @@ try {
   await drive('click', 'hide');
   await pause(500);
 
-  // ---- 8. leave
-  await page.evaluate(() => window.__sim.getSession().end());
-  await page.waitForFunction(() => !window.__sim.getSession(), null, { timeout: 5000 });
+  // ---- 8. the marked room survives leaving and re-entering AR
+  const leave = async () => {
+    await page.evaluate(() => window.__sim.getSession().end());
+    await page.waitForFunction(() => !window.__sim.getSession(), null, { timeout: 5000 });
+  };
+  const enter = async () => {
+    await page.evaluate(() => document.getElementById('enter').click());
+    await page.waitForFunction(() => window.__sim.getSession() && window.__sim.panel.mesh.visible, null, { timeout: 10_000 });
+    await drive('frames', 20);
+  };
+  await drive('useInput', 'controller');
+  await drive('press', 'trigger'); // bring the panel back
+  await say('标定的房间会保存：退出再进入 AR，不用重新标');
+  await drive('click', 'manual');
+  for (const [x, z] of corners) {
+    await drive('look', yawTo(x, z), -28, 600);
+    await drive('aimAndPull', x, 0, z, 450);
+  }
+  await drive('look', yawTo(...corners[0]), -28, 600);
+  await drive('aimAndPull', corners[0][0], 0, corners[0][1], 450);
+  await drive('look', 0, 12, 600);
+  await drive('aimAndPull', 0, 2.4, -1.6, 600);
+  await drive('look', 0, 0, 500);
+  await drive('frames', 20); // anchor creation and its persistent handle are asynchronous
   s = await snap();
-  check('ending the session hides the panel and drops the marked room', !s.panel.visible && s.manual.surfaces === 0);
+  check('a finished marking is saved with a persistent anchor', s.manual.surfaces === 6 && s.roomSaved && s.roomAnchored);
+  await leave();
+  s = await snap();
+  check('ending the session hides the panel and drops the in-memory room', !s.panel.visible && s.manual.surfaces === 0 && s.roomSaved);
+  await enter();
+  s = await snap();
+  check('re-entering AR restores the marked room from its anchor',
+    s.manual.surfaces === 6 && s.roomAnchored && Math.abs(s.manual.height - 2.4) < 0.05 && s.kinds.wall === 4 && !s.kinds.furniture,
+    `${JSON.stringify(s.kinds)}, height ${s.manual.height.toFixed(2)} m`);
+  await pause(1200);
+  await drive('click', 'manual'); // "clear marking"
+  s = await snap();
+  check('clearing the marking also forgets the saved room', s.manual.surfaces === 0 && !s.roomSaved && !s.roomAnchored && s.kinds.furniture > 0);
+  await leave();
+  await enter();
+  s = await snap();
+  check('a cleared room does not come back next session', s.manual.surfaces === 0 && s.kinds.furniture > 0);
+  await pause(600);
+
+  // ---- 9. leave
+  await leave();
+  s = await snap();
+  check('the app is back to the 2D page', !s.session && !s.panel.visible);
   check('no uncaught page errors', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 } catch (err) {
   check('scenario ran to completion', false, err.message.split('\n')[0]);
