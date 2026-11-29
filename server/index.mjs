@@ -15,7 +15,8 @@ import { STYLES, SURFACE_KINDS, NEGATIVE_PROMPT, buildPrompt } from './styles.mj
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const WEB = path.join(ROOT, 'web');
-const VENDOR = path.join(ROOT, 'node_modules', 'three');
+// URL prefix under /vendor/ -> package in node_modules (the iwer ones are dev-only, for ?emulate).
+const VENDORS = { three: 'three', iwer: 'iwer', 'iwer-sem': '@iwer/sem' };
 const CACHE = process.env.CACHE_DIR ?? path.join(ROOT, '.cache', 'textures');
 const CERT = path.join(ROOT, '.cert');
 const HTTP_PORT = Number(process.env.PORT ?? 8080);
@@ -180,9 +181,11 @@ async function api(req, res, url) {
 async function serveStatic(res, pathname) {
   let base = WEB;
   let rel = decodeURIComponent(pathname);
-  if (rel.startsWith('/vendor/three/')) {
-    base = VENDOR;
-    rel = rel.slice('/vendor/three'.length);
+  const vendor = /^\/vendor\/([^/]+)(\/.*)$/.exec(rel);
+  if (vendor) {
+    if (!Object.hasOwn(VENDORS, vendor[1])) return send(res, 404, 'not found');
+    base = path.join(ROOT, 'node_modules', VENDORS[vendor[1]]);
+    rel = vendor[2];
   }
   if (rel.endsWith('/')) rel += 'index.html';
   const file = path.join(base, rel);

@@ -60,7 +60,9 @@ function blotch(ctx, rand, c1, c2, cells = 4) {
 }
 
 const PATTERNS = {
-  blotch,
+  // Patterns are called with (ctx, rand, c1, c2, accent); blotch's own 5th
+  // parameter is the noise cell count, so the accent must not reach it.
+  blotch: (ctx, rand, c1, c2) => blotch(ctx, rand, c1, c2),
 
   neon(ctx, rand, base, glow) {
     blotch(ctx, rand, base, mix(base, glow, 0.12), 6);

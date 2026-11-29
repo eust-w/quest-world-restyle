@@ -7,9 +7,16 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env server/index.mjs",
     "test": "node --test test/*.test.mjs",
-    "fake-sd": "node tools/fake-sd.mjs"
+    "fake-sd": "node tools/fake-sd.mjs",
+    "simulate": "node tools/simulate.mjs",
+    "record": "node tools/simulate.mjs --record"
   },
   "dependencies": {
     "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@iwer/sem": "^2.8.0",
+    "iwer": "^2.8.0",
+    "playwright-core": "^1.65.1"
   }
 }

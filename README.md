@@ -7,6 +7,10 @@
 戴上头显，房间的墙、地板、天花板、家具被套上一层 AI 生成的「皮」：赛博朋克、木屋、冰洞、像素风……
 现实的几何不变，皮肤随便换；门窗可以保留真实画面。
 
+![仿真演示](docs/demo.gif)
+
+> 上面是**仿真录制**，不是真机画面：用 Meta 的 WebXR 模拟器（IWER，Quest 2 配置）加一个合成房间，由脚本操纵虚拟头显和手柄跑完整个流程（2 倍速）。灰色部分代表透视看到的真实房间，贴图是无 AI 后端时的程序化占位贴图。原速高清版：[docs/demo.mp4](docs/demo.mp4)。
+
 ## 工作原理
 
 ```
@@ -142,6 +146,8 @@ cp .env.example .env   # 填入 IMAGE_API_KEY，npm start 会自动读取
 | [web/src/seamless.js](web/src/seamless.js) | 把不可平铺的 AI 图处理成无缝贴图 |
 | [web/src/manual.js](web/src/manual.js) | 手动标定房间（标墙角 + 定高度） |
 | [web/src/panel.js](web/src/panel.js) | 头显内控制面板 |
+| [web/src/emulate.js](web/src/emulate.js) | 接入 WebXR 模拟器（`?emulate`） |
+| [tools/simulate.mjs](tools/simulate.mjs) | 头显流程的脚本化仿真与录像 |
 | [tools/fake-sd.mjs](tools/fake-sd.mjs) | 假 SD 服务，用于测试（`npm run fake-sd`） |
 
 ```bash
@@ -150,15 +156,33 @@ npm test          # 服务端测试（用假 SD 服务）
 
 桌面预览加 `?panel` 可查看头显内面板的样子，加 `?manual` 可查看手动标定出的（L 形）房间。
 
+### 在电脑上仿真头显
+
+不戴头显也能跑完整的 AR 流程。项目接入了 Meta 的 [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime) 模拟器（Quest 2 配置）和它的合成环境模块：一个扫描好的房间被当作透视画面渲染，并通过平面 / 网格检测上报，和头显「空间设置」给出的数据形式一致。
+
+```bash
+npm run simulate   # 无头 Chrome 里跑完整场景并逐步断言（需要本机装有 Chrome）
+npm run record     # 同上，并录制 docs/demo.mp4 和 docs/demo.gif（需要 ffmpeg）
+```
+
+脚本只通过"瞄准手柄射线 + 扣扳机"来操作应用，覆盖：进入 AR、表面换皮、门窗开洞、面板呼出与收起、切换风格、调覆盖强度、手动标定房间、输入提示词、退出。
+手动体验：浏览器打开 `http://localhost:8080/?emulate` 再点「进入 AR 换皮」。
+
+仿真验证的是应用逻辑和 WebXR 接口的对接，**不能代替真机**：追踪精度、透视对齐、帧率、真实手柄手感和系统键盘弹出都要在头显上确认。
+
 ## 验证状态
 
-- ✅ 桌面预览、风格切换、门窗开洞、家具整体包裹、无缝处理、多端同步、贴图生成与缓存（对假 SD 服务）
-- ⚠️ **尚未在 Quest 真机上运行过**，手势操作和头显内键盘输入也因此未验证；A1111 / ComfyUI / 云端 API 适配器只对照模拟接口测试过，未接真实模型或真实服务
+- ✅ **仿真通过**（IWER 的 Quest 2 配置，27 项检查）：进入 AR、平面 / 网格检测换皮、门窗开洞、面板定位与手柄射线点选、风格切换、覆盖强度、手动标定、提示词输入流程、退出
+- ✅ 服务端测试（对假的 SD / 云端接口）：贴图生成与缓存、三种后端、多端同步
+- ✅ 桌面预览：家具整体包裹、无缝处理
+- ⚠️ **尚未在 Quest 真机上运行过**：追踪与透视对齐、性能、手势、系统键盘、`.local` 地址解析都未验证
+- ⚠️ 三个 AI 后端适配器只对照模拟接口测试过，未接真实模型或真实服务
 
 ## 路线图
 
 - [x] 几何换皮：房间表面 + AI 可平铺贴图
 - [x] 多种风格预设 + 自定义提示词
+- [x] 电脑端 WebXR 仿真测试与演示录像
 - [ ] Quest 2 真机调试与对齐校准
 - [x] 手势捏合操作、头显内键盘输入提示词（待真机验证）
 - [ ] 语音输入提示词

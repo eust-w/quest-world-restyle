@@ -6,6 +6,13 @@ import { xrSurfaces, mockRoomSurfaces } from './surfaces.js';
 import { ManualRoom, roomSurfaces } from './manual.js';
 
 const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+
+// ?emulate installs a fake Quest 2 (see emulate.js). It must exist before
+// anything touches navigator.xr, hence the top-level await.
+const emulator = params.has('emulate')
+  ? await (await import('./emulate.js')).installEmulator(params.get('emulate') || undefined)
+  : null;
 
 // ------------------------------------------------------------------ renderer
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -234,6 +241,7 @@ const controllers = [0, 1].map((i) => {
 
 // ------------------------------------------------------------------------ XR
 let placePanel = false;
+let sessionFrames = 0;
 let sessionStart = 0;
 
 async function enterAR() {
@@ -250,6 +258,7 @@ async function enterAR() {
   controls.enabled = false;
   scanUsed = false;
   placePanel = true;
+  sessionFrames = 0;
   sessionStart = performance.now();
   report(`session started | features: ${session.enabledFeatures?.join(', ') ?? 'not reported'} | ` +
     `system keyboard: ${Boolean(session.isSystemKeyboardSupported)} | ${navigator.userAgent}`);
@@ -278,10 +287,10 @@ const FALLBACK_FLOOR = {
   polygon: [{ x: -3, z: -3 }, { x: 3, z: -3 }, { x: 3, z: 3 }, { x: -3, z: 3 }],
 };
 // ?manual previews a hand-marked (L-shaped) room on the desktop instead of the mock room.
-const mockRoom = new URLSearchParams(location.search).has('manual')
+const mockRoom = params.has('manual')
   ? roomSurfaces([[-2.5, -2], [2.5, -2], [2.5, 0.5], [0.5, 0.5], [0.5, 2], [-2.5, 2]].map(([x, z]) => ({ x, z })), 2.4)
   : mockRoomSurfaces();
-const DEBUG_PANEL = new URLSearchParams(location.search).has('panel');
+const DEBUG_PANEL = params.has('panel');
 
 /** e.g. "平面 6 · 网格 1 (wall×4 floor×1 table×1 couch×1)" — shown on the panel and logged. */
 function describe(surfaces) {
@@ -314,7 +323,9 @@ function xrFrame(frame) {
     refreshUi();
   }
 
-  if (placePanel) {
+  // `camera` only receives the headset pose inside renderer.render(), so on the
+  // session's first frame it still holds the desktop pose: wait one frame.
+  if (placePanel && sessionFrames++ > 0) {
     placePanel = false;
     panel.placeInFrontOf(camera);
   }
@@ -357,6 +368,11 @@ async function boot() {
       ? '此页面不是 HTTPS，WebXR 不可用。请在 Quest 浏览器打开上面的 https 地址。'
       : '当前浏览器不支持 WebXR AR —— 这里是桌面预览（模拟房间），可用来试风格和遥控头显。';
 }
+// Handles for the scripted simulation (tools/simulate.mjs).
+if (emulator) {
+  window.__sim = { device: emulator, THREE, skin, panel, manual, camera, controllers, getState: () => state, getSession: () => session };
+}
+
 boot().catch((err) => {
   $('status').textContent = `启动失败：${err.message}`;
 });

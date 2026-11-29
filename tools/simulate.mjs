@@ -1,0 +1,396 @@
+// End-to-end simulation of the headset experience on a desktop machine.
+//
+//   node tools/simulate.mjs            run the scenario, assert each step
+//   node tools/simulate.mjs --record   also record docs/demo.mp4 + docs/demo.gif
+//
+// Drives the real app in headless Chrome through Meta's WebXR emulator (IWER,
+// Quest 2 profile) and a captured synthetic room: enters AR, then moves the
+// emulated head and controller to use the app exactly as a person would — the
+// only way in is aiming the controller ray and pulling the trigger.
+// This is an emulator, not a headset: it checks our logic against the WebXR API,
+// not tracking quality, passthrough alignment or performance on the device.
+
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright-core';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const RECORD = process.argv.includes('--record');
+const PORT = 18700 + (process.pid % 200) * 2;
+const SIZE = { width: 1280, height: 720 };
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'restyle-sim-'));
+
+// ---------------------------------------------------------------- in the page
+// Everything here runs in the browser. `__sim` is exposed by main.js under ?emulate.
+function installDriver() {
+  const s = window.__sim, T = s.THREE, device = s.device;
+  const hand = device.controllers.right;
+  const FORWARD = new T.Vector3(0, 0, -1);
+  const HAND_OFFSET = { right: new T.Vector3(0.22, -0.22, -0.38), left: new T.Vector3(-0.22, -0.3, -0.3) };
+  let yaw = 0, pitch = 0;
+
+  const frames = (n = 3) => new Promise((done) => {
+    const step = () => (n-- > 0 ? requestAnimationFrame(step) : done());
+    step();
+  });
+  const tween = (ms, fn) => new Promise((done) => {
+    const start = performance.now();
+    const step = () => {
+      const t = Math.min(1, (performance.now() - start) / Math.max(1, ms));
+      fn(t * t * (3 - 2 * t));
+      t < 1 ? requestAnimationFrame(step) : done();
+    };
+    step();
+  });
+  const threeQ = (q) => new T.Quaternion(q.x, q.y, q.z, q.w);
+  const headQ = (y, p) => new T.Quaternion().setFromEuler(new T.Euler(p, y, 0, 'YXZ'));
+
+  function poseBody(y, p) {
+    const q = headQ(y, p);
+    device.quaternion.set(q.x, q.y, q.z, q.w);
+    const body = new T.Quaternion().setFromEuler(new T.Euler(0, y, 0)); // hands follow the torso, not the gaze
+    for (const side of ['left', 'right']) {
+      const pos = HAND_OFFSET[side].clone().applyQuaternion(body).add(device.position);
+      device.controllers[side].position.set(pos.x, pos.y, pos.z);
+    }
+    const lq = new T.Quaternion().setFromEuler(new T.Euler(-0.5, y, 0, 'YXZ')); // left hand rests, pointing down
+    device.controllers.left.quaternion.set(lq.x, lq.y, lq.z, lq.w);
+  }
+
+  /** Turn the head (degrees). The hands come along. */
+  async function look(yawDeg, pitchDeg = 0, ms = 700) {
+    const y0 = yaw, p0 = pitch, y1 = (yawDeg * Math.PI) / 180, p1 = (pitchDeg * Math.PI) / 180;
+    await tween(ms, (t) => poseBody(y0 + (y1 - y0) * t, p0 + (p1 - p0) * t));
+    yaw = y1;
+    pitch = p1;
+    await frames(2);
+  }
+
+  /** The app-side controller object that follows the emulated right hand. */
+  function appController() {
+    const p = new T.Vector3(hand.position.x, hand.position.y, hand.position.z);
+    const dist = (c) => c.getWorldPosition(new T.Vector3()).distanceTo(p);
+    return s.controllers.filter((c) => c.visible).sort((a, b) => dist(a) - dist(b))[0];
+  }
+
+  /** Rotate the right controller until the app's ray passes through `target` (world space). */
+  async function aim(target, ms = 500) {
+    for (let pass = 0; pass < 3; pass++) {
+      const c = appController();
+      const rayQ = c.getWorldQuaternion(new T.Quaternion());
+      const from = threeQ(hand.quaternion);
+      const offset = from.clone().invert().multiply(rayQ); // target-ray space relative to the device pose
+      const dir = target.clone().sub(c.getWorldPosition(new T.Vector3())).normalize();
+      const to = new T.Quaternion().setFromUnitVectors(FORWARD, dir).multiply(offset.invert());
+      await tween(pass === 0 ? ms : 0, (t) => {
+        const q = from.clone().slerp(to, t);
+        hand.quaternion.set(q.x, q.y, q.z, q.w);
+      });
+      await frames(3);
+    }
+  }
+
+  async function press(button, hold = 5) {
+    hand.updateButtonValue(button, 1);
+    await frames(hold);
+    hand.updateButtonValue(button, 0);
+    await frames(hold);
+  }
+
+  /** World-space centre of a panel button, found the way a user would: by what it does. */
+  function buttonCentre(action, arg) {
+    const b = s.panel.buttons.find((x) => x.action === action && (arg === undefined || x.arg === arg));
+    if (!b) throw new Error(`panel has no button ${action} ${arg ?? ''}`);
+    const { width: W, height: H } = s.panel.canvas;
+    const { width, height } = s.panel.mesh.geometry.parameters;
+    const local = new T.Vector3(((b.x + b.w / 2) / W - 0.5) * width, (0.5 - (b.y + b.h / 2) / H) * height, 0);
+    return s.panel.mesh.localToWorld(local);
+  }
+
+  async function click(action, arg, ms = 550) {
+    await aim(buttonCentre(action, arg), ms);
+    await frames(4); // let the hover highlight show
+    await press('trigger');
+  }
+
+  const aimXYZ = (x, y, z, ms) => aim(new T.Vector3(x, y, z), ms);
+
+  async function aimAndPull(x, y, z, ms = 650) {
+    await aim(new T.Vector3(x, y, z), ms);
+    await frames(6);
+    await press('trigger');
+  }
+
+  function snapshot() {
+    const kinds = {};
+    for (const e of s.skin.meshes.values()) kinds[e.kind] = (kinds[e.kind] ?? 0) + 1;
+    const head = s.camera.getWorldPosition(new T.Vector3());
+    const gaze = s.camera.getWorldDirection(new T.Vector3());
+    const toPanel = s.panel.mesh.position.clone().sub(head);
+    const openings = [...s.skin.meshes.values()].filter((e) => e.kind === 'opening');
+    return {
+      session: Boolean(s.getSession()), state: s.getState(), kinds,
+      skinVisible: s.skin.group.visible,
+      panel: {
+        visible: s.panel.mesh.visible, distance: toPanel.length(),
+        // how far off the (horizontal) gaze direction the panel sits, in degrees
+        offAxis: Math.atan2(gaze.x * toPanel.z - gaze.z * toPanel.x, gaze.x * toPanel.x + gaze.z * toPanel.z) * 180 / Math.PI,
+        buttons: s.panel.buttons.filter((b) => !b.passive).map((b) => `${b.action}:${b.arg ?? ''}`),
+        diag: s.panel.model.diag,
+      },
+      openingsAreHoles: openings.length > 0 && openings.every((e) => e.mesh.material === s.skin.hole),
+      manual: { phase: s.manual.phase, corners: s.manual.corners.length, height: s.manual.height, surfaces: s.manual.room?.length ?? 0 },
+      focused: document.activeElement?.id ?? null,
+      // Mean brightness (0-255) of each kind's current texture: catches blank textures.
+      luma: Object.fromEntries(Object.entries(s.skin.materials).map(([kind, mat]) => {
+        const c = document.createElement('canvas');
+        c.width = c.height = 32;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(mat.map.image, 0, 0, 32, 32);
+        const d = ctx.getImageData(0, 0, 32, 32).data;
+        let sum = 0;
+        for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] + d[i + 2];
+        return [kind, Math.round(sum / (d.length / 4) / 3)];
+      })),
+    };
+  }
+
+  function caption(text) {
+    let el = document.getElementById('sim-caption');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'sim-caption';
+      el.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;padding:14px 22px;' +
+        'font:600 24px/1.3 system-ui,"PingFang SC",sans-serif;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.75));pointer-events:none';
+      const tag = document.createElement('div');
+      tag.textContent = '仿真演示 · Meta IWER 模拟的 Quest 2 + 合成房间（非真机录制，贴图为程序化占位）';
+      tag.style.cssText = 'position:fixed;left:14px;top:12px;z-index:2147483647;padding:5px 12px;border-radius:8px;' +
+        'font:14px system-ui,"PingFang SC",sans-serif;color:#fff;background:rgba(0,0,0,.6);pointer-events:none';
+      document.body.append(el, tag);
+    }
+    el.textContent = text;
+  }
+
+  poseBody(0, 0);
+  window.__drive = { frames, look, aim, aimXYZ, press, click, aimAndPull, snapshot, caption };
+}
+
+// --------------------------------------------------------------------- runner
+const results = [];
+function check(name, ok, detail = '') {
+  results.push({ name, ok });
+  console.log(`${ok ? '✔' : '✖'} ${name}${detail ? `  — ${detail}` : ''}`);
+}
+
+const server = spawn(process.execPath, ['server/index.mjs'], {
+  cwd: ROOT, stdio: 'ignore',
+  env: {
+    ...process.env, PORT, HTTPS_PORT: PORT + 1, CACHE_DIR: path.join(tmp, 'cache'),
+    SD_URL: 'http://127.0.0.1:9', IMAGE_API_KEY: '', OPENAI_API_KEY: '', // offline: procedural textures only
+  },
+});
+const base = `http://127.0.0.1:${PORT}`;
+for (let i = 0; i < 50; i++) {
+  if (await fetch(`${base}/api/info`).then((r) => r.ok, () => false)) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
+
+const browser = await chromium.launch({
+  channel: 'chrome', headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist'],
+});
+const context = await browser.newContext({
+  viewport: SIZE, ...(RECORD ? { recordVideo: { dir: tmp, size: SIZE } } : {}),
+});
+const page = await context.newPage();
+const recordingStart = Date.now();
+const pageErrors = [];
+page.on('pageerror', (e) => pageErrors.push(e.message));
+
+const drive = (fn, ...args) => page.evaluate(([name, a]) => window.__drive[name](...a), [fn, args]);
+const snap = () => drive('snapshot');
+const say = (text) => drive('caption', text);
+const pause = (ms) => page.waitForTimeout(RECORD ? ms : Math.min(ms, 150));
+let enteredAt = 0;
+
+try {
+  await page.goto(`${base}/?emulate`);
+  await page.waitForFunction(() => window.__sim && !document.getElementById('enter').disabled, null, { timeout: 20_000 });
+  // Full-frame view for the recording; the 2D page is irrelevant inside the headset.
+  // (Moved off-screen rather than hidden, so the prompt field can still take focus.)
+  await page.addStyleTag({ content: 'aside { position: fixed !important; left: -9999px } #legend { display: none }' });
+  await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+  await page.evaluate(installDriver);
+
+  // ---- 1. enter AR
+  await page.evaluate(() => document.getElementById('enter').click());
+  await page.waitForFunction(() => window.__sim.getSession() && window.__sim.panel.mesh.visible, null, { timeout: 10_000 });
+  enteredAt = Date.now();
+  await say('进入 AR：系统房间数据里的墙、地板、家具被换上「赛博朋克」皮，窗户保留真实画面');
+  await pause(1800);
+  let s = await snap();
+  check('enters an immersive-ar session', s.session);
+  check('skins walls, floor, ceiling and furniture from plane/mesh detection',
+    s.kinds.wall >= 4 && s.kinds.floor >= 1 && s.kinds.ceiling >= 1 && s.kinds.furniture >= 1, JSON.stringify(s.kinds));
+  check('doors/windows are cut out as passthrough holes', s.openingsAreHoles);
+  check('panel opens in front of the viewer',
+    s.panel.visible && Math.abs(s.panel.distance - 0.77) < 0.1 && Math.abs(s.panel.offAxis) < 5,
+    `distance ${s.panel.distance.toFixed(2)} m, ${s.panel.offAxis.toFixed(1)}° off-axis`);
+  check('panel reports what was detected', /平面 \d+/.test(s.panel.diag), s.panel.diag);
+
+  // ---- 2. look around
+  await say('环顾四周：皮肤贴合在真实表面上，随头部移动保持对齐');
+  await drive('click', 'hide');
+  await drive('look', 55, -5, 1300);
+  await pause(500);
+  await drive('look', -60, -8, 2000);
+  await pause(500);
+  await drive('look', 0, 0, 1100);
+  s = await snap();
+  check('panel hides on request', !s.panel.visible);
+  await drive('press', 'trigger');
+  s = await snap();
+  check('pulling the trigger brings the hidden panel back', s.panel.visible && Math.abs(s.panel.offAxis) < 5);
+
+  // ---- 3. switch styles with the controller ray
+  for (const [id, name] of [['cabin', '林间木屋'], ['ice', '冰川洞穴'], ['castle', '中世纪城堡']]) {
+    await say(`用手柄射线点选风格：${name}`);
+    await drive('click', 'style', id);
+    s = await snap();
+    check(`trigger on the panel selects style "${id}"`, s.state.styleId === id);
+    if (id === 'ice') check('the pale "ice" textures are not blank', Math.min(...Object.values(s.luma)) > 90, JSON.stringify(s.luma));
+    await pause(900);
+    await drive('click', 'hide');
+    await drive('look', id === 'ice' ? -40 : 35, -6, 900);
+    await pause(700);
+    await drive('look', 0, 0, 800);
+    await drive('press', 'trigger');
+  }
+
+  // ---- 4. coverage, openings
+  await say('调低覆盖强度：真实房间从皮肤下面透出来');
+  for (let i = 0; i < 5; i++) await drive('click', 'opacity', -0.1, 180);
+  s = await snap();
+  check('"−" lowers coverage', Math.abs(s.state.opacity - 0.4) < 1e-6, `opacity ${s.state.opacity}`);
+  await pause(1300);
+  for (let i = 0; i < 5; i++) await drive('click', 'opacity', 0.1, 180);
+  s = await snap();
+  check('"+" restores coverage', Math.abs(s.state.opacity - 0.9) < 1e-6, `opacity ${s.state.opacity}`);
+
+  await say('门窗可以选择保留真实画面，或一起覆盖');
+  await drive('click', 'openings');
+  await pause(900);
+  s = await snap();
+  check('openings toggle covers doors/windows', s.state.keepOpenings === false && !s.openingsAreHoles);
+  await drive('click', 'openings');
+  s = await snap();
+  check('openings toggle restores the holes', s.state.keepOpenings === true && s.openingsAreHoles);
+  await pause(500);
+
+  // ---- 5. mark the room by hand
+  const before = s.kinds;
+  await say('手动标定：皮肤隐藏，用射线指向墙角处的地面逐个标点');
+  await drive('click', 'manual');
+  s = await snap();
+  check('manual marking starts and reveals the real room', s.manual.phase === 'corners' && !s.skinVisible && !s.panel.visible);
+  await pause(700);
+  const corners = [[-1.3, -1.6], [1.3, -1.6], [1.3, 1.2], [-1.3, 1.2]];
+  const yawTo = (x, z) => (Math.atan2(-x, -z) * 180) / Math.PI;
+  for (const [x, z] of corners) {
+    await drive('look', yawTo(x, z), -28, 800);
+    await drive('aimAndPull', x, 0, z);
+  }
+  s = await snap();
+  check('each trigger pull adds a corner', s.manual.corners === 4);
+  await say('指回第一个点闭合轮廓，再指向墙顶确定高度');
+  await drive('look', yawTo(...corners[0]), -28, 900);
+  await drive('aimAndPull', corners[0][0] + 0.1, 0, corners[0][1] + 0.1);
+  s = await snap();
+  check('aiming near the first corner closes the outline', s.manual.phase === 'height' && s.manual.corners === 4);
+  await drive('look', 0, 12, 900);
+  await drive('aimXYZ', 0, 1.9, -1.6, 500); // sweep up the wall: the wireframe follows
+  await drive('aimAndPull', 0, 2.5, -1.6, 900);
+  s = await snap();
+  check('aiming at the wall top sets the height and builds the room',
+    s.manual.phase === 'idle' && s.manual.surfaces === 6 && Math.abs(s.manual.height - 2.5) < 0.05,
+    `height ${s.manual.height.toFixed(2)} m, ${s.manual.surfaces} surfaces`);
+  check('the hand-marked room replaces the detected one',
+    s.skinVisible && s.kinds.wall === 4 && s.kinds.floor === 1 && s.kinds.ceiling === 1 && !s.kinds.furniture, JSON.stringify(s.kinds));
+  await say('标定完成：生成地板、四面墙和天花板');
+  await drive('look', 0, 0, 600);
+  await drive('click', 'hide');
+  await drive('look', 60, 0, 1200);
+  await drive('look', -50, 0, 1600);
+  await drive('look', 0, 0, 900);
+  await drive('press', 'trigger');
+  await say('清除标定，回到系统房间数据');
+  await drive('click', 'manual');
+  await pause(900);
+  s = await snap();
+  check('clearing the marking returns to the detected room', s.manual.surfaces === 0 && s.kinds.furniture === before.furniture, JSON.stringify(s.kinds));
+
+  // ---- 6. typing a prompt in the headset
+  // The emulator's sessions report isSystemKeyboardSupported = false, so the app
+  // must not offer the button. Then force the flag on to exercise the entry flow
+  // itself; the real keyboard overlay can only be checked on a headset.
+  check('hides prompt entry when the session reports no system keyboard', !s.panel.buttons.includes('keyboard:'));
+  await page.evaluate(() => Object.defineProperty(window.__sim.getSession(), 'isSystemKeyboardSupported', { get: () => true }));
+  await drive('click', 'reroll'); // any state change redraws the panel
+  s = await snap();
+  check('offers prompt entry once the session reports a system keyboard', s.panel.buttons.includes('keyboard:'));
+  await say('（强制开启键盘支持）点「输入提示词」输入自定义风格');
+  await drive('click', 'keyboard');
+  s = await snap();
+  check('the prompt button focuses the text field', s.focused === 'prompt');
+  await page.keyboard.type('underwater coral reef', { delay: RECORD ? 40 : 0 });
+  await page.evaluate(() => document.getElementById('prompt').blur());
+  await pause(1200);
+  s = await snap();
+  check('the typed prompt becomes the active custom style',
+    s.state.styleId === 'custom' && s.state.prompt === 'underwater coral reef', `${s.state.styleId}: ${s.state.prompt}`);
+  await drive('click', 'hide');
+  await drive('look', 40, -5, 1100);
+  await drive('look', -35, -5, 1500);
+  await drive('look', 0, 0, 800);
+  await pause(600);
+
+  // ---- 7. leave
+  await page.evaluate(() => window.__sim.getSession().end());
+  await page.waitForFunction(() => !window.__sim.getSession(), null, { timeout: 5000 });
+  s = await snap();
+  check('ending the session hides the panel and drops the marked room', !s.panel.visible && s.manual.surfaces === 0);
+  check('no uncaught page errors', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+} catch (err) {
+  check('scenario ran to completion', false, err.message.split('\n')[0]);
+  await page.screenshot({ path: path.join(tmp, 'failure.png') }).catch(() => {});
+  console.log(`  screenshot: ${path.join(tmp, 'failure.png')}`);
+}
+
+const endedAt = Date.now();
+await context.close(); // finalises the video file
+await browser.close();
+server.kill();
+
+if (RECORD && enteredAt && results.every((r) => r.ok)) {
+  const raw = await page.video().path();
+  const from = ((enteredAt - recordingStart) / 1000 - 0.3).toFixed(2);
+  const length = ((endedAt - enteredAt) / 1000 + 0.3).toFixed(2);
+  const docs = path.join(ROOT, 'docs');
+  fs.mkdirSync(docs, { recursive: true });
+  const ff = (...args) => execFileSync('ffmpeg', ['-y', '-loglevel', 'error', ...args]);
+  ff('-ss', from, '-t', length, '-i', raw, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '26',
+    '-movflags', '+faststart', path.join(docs, 'demo.mp4'));
+  // GitHub READMEs only autoplay images, so also make a sped-up GIF.
+  ff('-i', path.join(docs, 'demo.mp4'), '-filter_complex',
+    '[0:v]setpts=PTS/2,fps=8,scale=560:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=bayer:bayer_scale=4',
+    path.join(docs, 'demo.gif'));
+  for (const f of ['demo.mp4', 'demo.gif']) {
+    console.log(`recorded docs/${f}  (${(fs.statSync(path.join(docs, f)).size / 1e6).toFixed(1)} MB)`);
+  }
+}
+if (!results.some((r) => !r.ok)) fs.rmSync(tmp, { recursive: true, force: true });
+
+const failed = results.filter((r) => !r.ok).length;
+console.log(`\n${results.length - failed}/${results.length} checks passed`);
+process.exit(failed ? 1 : 0);
