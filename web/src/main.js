@@ -16,8 +16,12 @@ $('stage').appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 50);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x9090a0, 2.6));
-const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+// Quest 2 exposes no light estimation, so the skin's lighting is matched to the
+// room by hand with the brightness control.
+const LIGHT = { sky: 2.6, sun: 1.2 };
+const sky = new THREE.HemisphereLight(0xffffff, 0x9090a0, LIGHT.sky);
+scene.add(sky);
+const sun = new THREE.DirectionalLight(0xffffff, LIGHT.sun);
 sun.position.set(1, 3, 2);
 scene.add(sun);
 
@@ -41,7 +45,8 @@ resize();
 
 // ------------------------------------------------------------- state + skin
 let styles = [];
-let state = { styleId: null, prompt: '', opacity: 0.9, keepOpenings: true, variant: 0 };
+let state = { styleId: null, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0 };
+let diag = '';
 let styleKey = null;
 let statusText = '';
 let session = null;
@@ -74,6 +79,8 @@ function applyState(next) {
     skin.setStyle(resolveStyle(next), next.variant);
   }
   skin.setOpacity(next.opacity);
+  sky.intensity = LIGHT.sky * next.brightness;
+  sun.intensity = LIGHT.sun * next.brightness;
   skin.setKeepOpenings(next.keepOpenings);
   refreshUi();
 }
@@ -97,9 +104,20 @@ async function pushState(patch) {
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+// The headset has no visible console, so errors and what WebXR reports are sent
+// to the server, which prints them in the terminal on the computer.
+function report(msg) {
+  try {
+    navigator.sendBeacon('/api/log', JSON.stringify({ msg }));
+  } catch { /* diagnostics must never break the app */ }
+}
+addEventListener('error', (e) => report(`error: ${e.message} @ ${e.filename}:${e.lineno}`));
+addEventListener('unhandledrejection', (e) => report(`unhandled rejection: ${e.reason?.stack ?? e.reason}`));
+
 function act(action, arg) {
   if (action === 'style') pushState({ styleId: arg });
   else if (action === 'opacity') pushState({ opacity: clamp(Math.round((state.opacity + arg) * 10) / 10, 0.1, 1) });
+  else if (action === 'brightness') pushState({ brightness: clamp(Math.round((state.brightness + arg) * 10) / 10, 0.3, 1.5) });
   else if (action === 'openings') pushState({ keepOpenings: !state.keepOpenings });
   else if (action === 'reroll') pushState({ variant: state.variant + 1 });
   else if (action === 'hide') panel.mesh.visible = false;
@@ -117,9 +135,11 @@ function refreshUi() {
   for (const btn of $('styles').children) btn.classList.toggle('active', btn.dataset.id === state.styleId);
   $('opacity').value = state.opacity;
   $('opacity-value').textContent = `${Math.round(state.opacity * 100)}%`;
+  $('brightness').value = state.brightness;
+  $('brightness-value').textContent = `${Math.round(state.brightness * 100)}%`;
   $('openings').checked = state.keepOpenings;
   if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
-  panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported) });
+  panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag });
 }
 
 function buildUi() {
@@ -144,6 +164,7 @@ function buildUi() {
   // In a session the keyboard is dismissed without a form submit, so apply on change.
   $('prompt').onchange = () => session && applyPrompt();
   $('opacity').oninput = (e) => pushState({ opacity: Number(e.target.value) });
+  $('brightness').oninput = (e) => pushState({ brightness: Number(e.target.value) });
   $('openings').onchange = (e) => pushState({ keepOpenings: e.target.checked });
   $('reroll').onclick = () => act('reroll');
   $('enter').onclick = enterAR;
@@ -201,13 +222,22 @@ async function enterAR() {
     });
   } catch (err) {
     $('xr-note').textContent = `无法进入 AR：${err.message}`;
+    report(`requestSession failed: ${err.name}: ${err.message}`);
     return;
   }
   controls.enabled = false;
   scanUsed = false;
   placePanel = true;
   sessionStart = performance.now();
+  report(`session started | features: ${session.enabledFeatures?.join(', ') ?? 'not reported'} | ` +
+    `system keyboard: ${Boolean(session.isSystemKeyboardSupported)} | ${navigator.userAgent}`);
+  session.addEventListener('inputsourceschange', () => {
+    const sources = [...session.inputSources].map((s) => `${s.handedness} ${s.hand ? 'hand' : 'controller'}`);
+    report(`input sources: ${sources.join(', ') || 'none'}`);
+  });
   session.addEventListener('end', () => {
+    report('session ended');
+    diag = '';
     session = null;
     canScan = false;
     panel.mesh.visible = false;
@@ -226,11 +256,26 @@ const FALLBACK_FLOOR = {
 const mockRoom = mockRoomSurfaces();
 const DEBUG_PANEL = new URLSearchParams(location.search).has('panel');
 
+/** e.g. "平面 6 · 网格 1 (wall×4 floor×1 table×1 couch×1)" — shown on the panel and logged. */
+function describe(surfaces) {
+  const labels = new Map();
+  for (const s of surfaces) labels.set(s.label ?? '无标签', (labels.get(s.label ?? '无标签') ?? 0) + 1);
+  const planes = surfaces.filter((s) => s.polygon).length;
+  const detail = [...labels].map(([label, n]) => `${label}×${n}`).join(' ');
+  return `平面 ${planes} · 网格 ${surfaces.length - planes}${detail ? ` (${detail})` : ''}`;
+}
+
 function xrFrame(frame) {
   const surfaces = xrSurfaces(frame, renderer.xr.getReferenceSpace());
   // No room data (Space Setup not done, or permission denied): skin at least the
   // floor, and after a grace period offer to launch the system room scan.
   const empty = surfaces.length === 0;
+  const summary = describe(surfaces);
+  if (summary !== diag) {
+    diag = summary;
+    report(`surfaces: ${summary}`);
+    refreshUi();
+  }
   skin.sync(empty ? [FALLBACK_FLOOR] : surfaces);
   const offerScan = empty && !scanUsed && performance.now() - sessionStart > 3000 &&
     typeof session.initiateRoomCapture === 'function';
@@ -268,7 +313,7 @@ async function boot() {
   styles = info.styles;
   buildUi();
   applyState(info.state);
-  $('quest-url').textContent = info.questUrls[0] ?? '（未找到局域网地址）';
+  $('quest-url').textContent = info.questUrls.join('  或  ') || '（未找到局域网地址）';
 
   new EventSource('/api/events').onmessage = (e) => {
     if (pending === 0) applyState(JSON.parse(e.data));

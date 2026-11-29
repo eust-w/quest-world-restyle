@@ -125,6 +125,10 @@ test('shared state: validates patches and pushes them to listeners', async (t) =
   assert.equal(s.opacity, 1, 'opacity is clamped');
   assert.match(new TextDecoder().decode((await reader.read()).value), /"styleId":"ice"/);
 
+  s = await post({ brightness: 0 });
+  assert.equal(s.brightness, 0.3, 'brightness is clamped');
+  assert.equal((await fetch(`${base}/api/log`, { method: 'POST', body: JSON.stringify({ msg: 'hi' }) })).status, 200);
+
   s = await post({ styleId: 'nope' });
   assert.equal(s.styleId, 'ice', 'unknown styles are ignored');
   s = await post({ styleId: 'custom' });

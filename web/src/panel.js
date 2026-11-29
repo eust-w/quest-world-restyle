@@ -3,7 +3,7 @@
 
 import * as THREE from 'three';
 
-const W = 1024, H = 640;
+const W = 1024, H = 760;
 const FONT = '"Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif';
 
 const keyOf = (b) => (b && !b.passive ? `${b.action}:${b.arg}` : null);
@@ -25,7 +25,7 @@ export class Panel {
     this.mesh.renderOrder = 100;
     this.buttons = [];
     this.hoverKey = null;
-    this.model = { styles: [], state: {}, status: '', canScan: false, canType: false };
+    this.model = { styles: [], state: {}, status: '', canScan: false, canType: false, diag: '' };
   }
 
   set(model) {
@@ -60,19 +60,31 @@ export class Panel {
         label: s.name, accent: s.accent, active: state.styleId === s.id, action: s.action ?? 'style', arg: s.id,
       });
     });
-    const y = H - 156, h = 108;
-    const row = [
-      { w: 110, label: '−', action: 'opacity', arg: -0.1 },
-      { w: 190, label: `覆盖 ${Math.round((state.opacity ?? 1) * 100)}%`, passive: true },
-      { w: 110, label: '+', action: 'opacity', arg: 0.1 },
-      { w: 210, label: state.keepOpenings ? '门窗：保留' : '门窗：覆盖', action: 'openings' },
-      { w: 160, label: '换一版', action: 'reroll' },
-      { w: 160, label: canScan ? '扫描房间' : '收起', action: canScan ? 'scan' : 'hide' },
+    const pct = (v) => `${Math.round((v ?? 1) * 100)}%`;
+    const h = 108;
+    const rows = [
+      [H - 276, [
+        { w: 100, label: '−', action: 'opacity', arg: -0.1 },
+        { w: 230, label: `覆盖 ${pct(state.opacity)}`, passive: true },
+        { w: 100, label: '+', action: 'opacity', arg: 0.1 },
+        { w: 40, label: '', passive: true },
+        { w: 100, label: '−', action: 'brightness', arg: -0.1 },
+        { w: 230, label: `亮度 ${pct(state.brightness)}`, passive: true },
+        { w: 100, label: '+', action: 'brightness', arg: 0.1 },
+      ]],
+      [H - 156, [
+        { w: 250, label: state.keepOpenings ? '门窗：保留' : '门窗：覆盖', action: 'openings' },
+        { w: 220, label: '换一版', action: 'reroll' },
+        ...(canScan ? [{ w: 220, label: '扫描房间', action: 'scan' }] : []),
+        { w: 220, label: '收起', action: 'hide' },
+      ]],
     ];
-    let x = 20;
-    for (const b of row) {
-      buttons.push({ ...b, x, y, h });
-      x += b.w + 9;
+    for (const [y, row] of rows) {
+      let x = 20;
+      for (const b of row) {
+        buttons.push({ ...b, x, y, h });
+        x += b.w + 9;
+      }
     }
     return buttons;
   }
@@ -111,6 +123,8 @@ export class Panel {
     ctx.fillStyle = '#6f7890';
     ctx.font = `20px ${FONT}`;
     ctx.fillText('扳机或手指捏合：选择     面板收起后，再按一次即可呼出', 28, H - 14);
+    ctx.textAlign = 'right';
+    ctx.fillText(this.model.diag, W - 28, H - 14, 420); // what the headset detected
     this.texture.needsUpdate = true;
   }
 

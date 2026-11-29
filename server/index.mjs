@@ -29,7 +29,7 @@ const MIME = {
 
 // ---------------------------------------------------------------- shared state
 // One style for everyone connected, so a desktop browser can drive the headset.
-let state = { styleId: STYLES[0].id, prompt: '', opacity: 0.9, keepOpenings: true, variant: 0, rev: 0 };
+let state = { styleId: STYLES[0].id, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0, rev: 0 };
 const listeners = new Set();
 
 function setState(patch) {
@@ -39,6 +39,7 @@ function setState(patch) {
   }
   if (typeof patch.prompt === 'string') next.prompt = patch.prompt.slice(0, 300);
   if (Number.isFinite(patch.opacity)) next.opacity = Math.min(1, Math.max(0.1, patch.opacity));
+  if (Number.isFinite(patch.brightness)) next.brightness = Math.min(1.5, Math.max(0.3, patch.brightness));
   if (typeof patch.keepOpenings === 'boolean') next.keepOpenings = patch.keepOpenings;
   if (Number.isInteger(patch.variant)) next.variant = Math.max(0, patch.variant);
   if (next.styleId === 'custom' && !next.prompt.trim()) next.styleId = state.styleId === 'custom' ? STYLES[0].id : state.styleId;
@@ -102,6 +103,23 @@ function imageMime(buf) {
 }
 
 // ----------------------------------------------------------------------- http
+/** This machine's Bonjour name (e.g. my-mac.local): a URL that survives IP changes. */
+function localName() {
+  try {
+    if (process.platform === 'darwin') {
+      return `${execFileSync('scutil', ['--get', 'LocalHostName'], { encoding: 'utf8' }).trim()}.local`;
+    }
+  } catch { /* fall through */ }
+  const host = os.hostname();
+  return host.endsWith('.local') ? host : null;
+}
+const LOCAL_NAME = localName();
+
+function questUrls() {
+  const hosts = [...lanAddresses(), ...(LOCAL_NAME ? [LOCAL_NAME] : [])];
+  return hosts.map((host) => `https://${host}:${HTTPS_PORT}`);
+}
+
 function lanAddresses() {
   return Object.values(os.networkInterfaces()).flat()
     .filter((a) => a && a.family === 'IPv4' && !a.internal).map((a) => a.address);
@@ -131,12 +149,18 @@ async function api(req, res, url) {
     const backend = await sd.detect();
     return send(res, 200, {
       styles: STYLES, state, backend: backend?.kind ?? null,
-      questUrls: lanAddresses().map((ip) => `https://${ip}:${HTTPS_PORT}`),
+      questUrls: questUrls(),
     });
   }
   if (route === 'POST /api/state') {
     setState(await readJson(req));
     return send(res, 200, state);
+  }
+  if (route === 'POST /api/log') {
+    // Diagnostics from the headset, which has no visible console of its own.
+    const msg = String((await readJson(req)).msg ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 2000);
+    if (msg) console.log(`[client ${req.socket.remoteAddress}] ${msg}`);
+    return send(res, 200, {});
   }
   if (route === 'GET /api/events') {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
@@ -188,21 +212,23 @@ async function handler(req, res) {
 function ensureCert() {
   const key = path.join(CERT, 'key.pem');
   const cert = path.join(CERT, 'cert.pem');
-  const ips = ['127.0.0.1', ...lanAddresses()];
-  const stamp = path.join(CERT, 'ips.txt');
-  const fresh = fs.existsSync(key) && fs.existsSync(cert) &&
-    fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === ips.join(',');
-  if (!fresh) {
+  const names = ['DNS:localhost', 'IP:127.0.0.1', ...lanAddresses().map((ip) => `IP:${ip}`)];
+  if (LOCAL_NAME) names.push(`DNS:${LOCAL_NAME}`);
+  // Generated once and then kept: the headset remembers its "proceed anyway"
+  // choice per certificate, so a stable certificate plus the stable .local name
+  // means accepting the warning a single time, even when the LAN IP changes.
+  const stamp = path.join(CERT, 'v2');
+  if (!(fs.existsSync(key) && fs.existsSync(cert) && fs.existsSync(stamp))) {
     fs.mkdirSync(CERT, { recursive: true });
     const cnf = path.join(CERT, 'openssl.cnf');
     fs.writeFileSync(cnf, [
       '[req]', 'distinguished_name=dn', 'x509_extensions=v3', 'prompt=no',
       '[dn]', 'CN=quest-world-restyle',
-      '[v3]', `subjectAltName=DNS:localhost,${ips.map((ip) => `IP:${ip}`).join(',')}`,
+      '[v3]', `subjectAltName=${names.join(',')}`,
     ].join('\n'));
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
       '-keyout', key, '-out', cert, '-config', cnf], { stdio: 'ignore' });
-    fs.writeFileSync(stamp, ips.join(','));
+    fs.writeFileSync(stamp, '');
   }
   return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
 }
@@ -212,7 +238,7 @@ http.createServer(handler).listen(HTTP_PORT, () => {
 });
 try {
   https.createServer(ensureCert(), handler).listen(HTTPS_PORT, () => {
-    for (const ip of lanAddresses()) console.log(`Open in the Quest browser:         https://${ip}:${HTTPS_PORT}`);
+    for (const url of questUrls()) console.log(`Open in the Quest browser:         ${url}`);
   });
 } catch (err) {
   console.warn(`HTTPS disabled (${err.message}). The Quest needs HTTPS; install openssl or use a tunnel.`);
