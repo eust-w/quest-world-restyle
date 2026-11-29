@@ -3,7 +3,7 @@
 
 import * as THREE from 'three';
 
-const W = 1024, H = 760;
+const W = 1024, H = 880;
 const FONT = '"Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif';
 
 const keyOf = (b) => (b && !b.passive ? `${b.action}:${b.arg}` : null);
@@ -62,7 +62,13 @@ export class Panel {
     });
     const pct = (v) => `${Math.round((v ?? 1) * 100)}%`;
     const h = 108;
+    const on = state.surfaces ?? {};
     const rows = [
+      [H - 396, [
+        { w: 190, label: '换皮范围', passive: true },
+        ...[['wall', '墙面'], ['floor', '地板'], ['ceiling', '天花板'], ['furniture', '家具']].map(([kind, label]) => (
+          { w: 180, label, action: 'surface', arg: kind, active: on[kind] !== false })),
+      ]],
       [H - 276, [
         { w: 100, label: '−', action: 'opacity', arg: -0.1 },
         { w: 230, label: `覆盖 ${pct(state.opacity)}`, passive: true },

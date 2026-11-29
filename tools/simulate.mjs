@@ -147,6 +147,8 @@ function installDriver() {
     return {
       session: Boolean(s.getSession()), state: s.getState(), kinds,
       skinVisible: s.skin.group.visible,
+      shown: Object.fromEntries(['wall', 'floor', 'ceiling', 'furniture', 'opening'].map((kind) => [kind,
+        [...s.skin.meshes.values()].filter((e) => e.kind === kind).every((e) => e.mesh.visible)])),
       panel: {
         visible: s.panel.mesh.visible, distance: toPanel.length(),
         // how far off the (horizontal) gaze direction the panel sits, in degrees
@@ -303,6 +305,26 @@ try {
   s = await snap();
   check('openings toggle restores the holes', s.state.keepOpenings === true && s.openingsAreHoles);
   await pause(500);
+
+  await say('换皮范围：让地板保持真实，地上的东西不会被皮盖住');
+  await drive('click', 'surface', 'floor');
+  s = await snap();
+  check('the floor switch leaves the floor real and everything else skinned',
+    s.state.surfaces.floor === false && !s.shown.floor && s.shown.wall && s.shown.ceiling && s.shown.furniture, JSON.stringify(s.shown));
+  await pause(700);
+  await drive('click', 'hide');
+  await drive('look', 0, -35, 900);
+  await pause(900);
+  await drive('look', 0, 0, 700);
+  await drive('press', 'trigger');
+  await drive('click', 'surface', 'wall');
+  s = await snap();
+  check('switching walls off also releases their doors and windows', !s.shown.wall && !s.shown.opening && s.shown.furniture);
+  await pause(700);
+  await drive('click', 'surface', 'wall');
+  await drive('click', 'surface', 'floor');
+  s = await snap();
+  check('switching them back on restores the full skin', Object.values(s.shown).every(Boolean), JSON.stringify(s.shown));
 
   // ---- 5. mark the room by hand
   const before = s.kinds;

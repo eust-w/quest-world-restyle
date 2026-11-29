@@ -34,6 +34,7 @@ export class Skin {
       color: 0x000000, opacity: 0, transparent: true, blending: THREE.NoBlending, side: THREE.DoubleSide,
     });
     this.keepOpenings = true;
+    this.enabled = Object.fromEntries(KINDS.map((kind) => [kind, true]));
     this.opacity = 0.9;
     this.fade = 1;
     this.meshes = new Map(); // surface id -> { mesh, version, kind }
@@ -67,6 +68,7 @@ export class Skin {
         this.#assign(entry);
       }
       entry.mesh.matrix.fromArray(s.matrix);
+      entry.mesh.visible = this.#shown(entry.kind);
     }
     for (const [id, entry] of this.meshes) {
       if (seen.has(id)) continue;
@@ -80,6 +82,17 @@ export class Skin {
     const opening = entry.kind === 'opening';
     entry.mesh.material = opening ? (this.keepOpenings ? this.hole : this.materials.wall) : this.materials[entry.kind];
     entry.mesh.renderOrder = opening ? 10 : 0; // holes are cut after the walls are drawn
+  }
+
+  /** Doors and windows sit in walls, so they follow the wall switch. */
+  #shown(kind) {
+    return this.enabled[kind === 'opening' ? 'wall' : kind];
+  }
+
+  /** Choose which kinds of surface get a skin, e.g. leave the floor real to keep obstacles visible. */
+  setEnabled(enabled) {
+    Object.assign(this.enabled, enabled);
+    for (const entry of this.meshes.values()) entry.mesh.visible = this.#shown(entry.kind);
   }
 
   setKeepOpenings(keep) {

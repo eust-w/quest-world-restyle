@@ -53,7 +53,8 @@ resize();
 
 // ------------------------------------------------------------- state + skin
 let styles = [];
-let state = { styleId: null, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0 };
+const ALL_SURFACES = { wall: true, floor: true, ceiling: true, furniture: true };
+let state = { styleId: null, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0, surfaces: ALL_SURFACES };
 let diag = '';
 let styleKey = null;
 let statusText = '';
@@ -81,7 +82,8 @@ function resolveStyle(s) {
 }
 
 function applyState(next) {
-  state = next;
+  state = { ...next, surfaces: { ...ALL_SURFACES, ...next.surfaces } };
+  skin.setEnabled(state.surfaces);
   const key = `${next.styleId}|${next.styleId === 'custom' ? next.prompt : ''}|${next.variant}`;
   if (key !== styleKey) {
     styleKey = key;
@@ -127,6 +129,7 @@ function act(action, arg) {
   if (action === 'style') pushState({ styleId: arg });
   else if (action === 'opacity') pushState({ opacity: clamp(Math.round((state.opacity + arg) * 10) / 10, 0.1, 1) });
   else if (action === 'brightness') pushState({ brightness: clamp(Math.round((state.brightness + arg) * 10) / 10, 0.3, 1.5) });
+  else if (action === 'surface') pushState({ surfaces: { ...state.surfaces, [arg]: !state.surfaces[arg] } });
   else if (action === 'openings') pushState({ keepOpenings: !state.keepOpenings });
   else if (action === 'reroll') pushState({ variant: state.variant + 1 });
   else if (action === 'hide') panel.mesh.visible = false;
@@ -153,6 +156,7 @@ function refreshUi() {
   $('brightness').value = state.brightness;
   $('brightness-value').textContent = `${Math.round(state.brightness * 100)}%`;
   $('openings').checked = state.keepOpenings;
+  for (const box of $('surfaces').querySelectorAll('input')) box.checked = state.surfaces[box.value];
   if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
   panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
 }
@@ -180,6 +184,7 @@ function buildUi() {
   $('prompt').onchange = () => session && applyPrompt();
   $('opacity').oninput = (e) => pushState({ opacity: Number(e.target.value) });
   $('brightness').oninput = (e) => pushState({ brightness: Number(e.target.value) });
+  $('surfaces').onchange = (e) => act('surface', e.target.value);
   $('openings').onchange = (e) => pushState({ keepOpenings: e.target.checked });
   $('reroll').onclick = () => act('reroll');
   $('enter').onclick = enterAR;

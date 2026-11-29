@@ -30,11 +30,16 @@ const MIME = {
 
 // ---------------------------------------------------------------- shared state
 // One style for everyone connected, so a desktop browser can drive the headset.
-let state = { styleId: STYLES[0].id, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0, rev: 0 };
+const DEFAULT_STATE = {
+  styleId: STYLES[0].id, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0,
+  surfaces: Object.fromEntries(SURFACE_KINDS.map((kind) => [kind, true])), // which kinds are skinned
+};
+const STATE_FILE = path.join(CACHE, 'state.json');
 const listeners = new Set();
 
-function setState(patch) {
-  const next = { ...state };
+/** Apply the valid parts of an untrusted patch; everything else is ignored. */
+function merge(base, patch) {
+  const next = { ...base, surfaces: { ...base.surfaces } };
   if (typeof patch.styleId === 'string' && (patch.styleId === 'custom' || STYLES.some((s) => s.id === patch.styleId))) {
     next.styleId = patch.styleId;
   }
@@ -43,11 +48,31 @@ function setState(patch) {
   if (Number.isFinite(patch.brightness)) next.brightness = Math.min(1.5, Math.max(0.3, patch.brightness));
   if (typeof patch.keepOpenings === 'boolean') next.keepOpenings = patch.keepOpenings;
   if (Number.isInteger(patch.variant)) next.variant = Math.max(0, patch.variant);
-  if (next.styleId === 'custom' && !next.prompt.trim()) next.styleId = state.styleId === 'custom' ? STYLES[0].id : state.styleId;
-  next.rev = state.rev + 1;
-  state = next;
+  for (const kind of SURFACE_KINDS) {
+    if (typeof patch.surfaces?.[kind] === 'boolean') next.surfaces[kind] = patch.surfaces[kind];
+  }
+  if (next.styleId === 'custom' && !next.prompt.trim()) next.styleId = base.styleId === 'custom' ? STYLES[0].id : base.styleId;
+  return next;
+}
+
+// Settings survive a restart (the file goes through the same validation as a patch).
+function loadState() {
+  try {
+    return merge(DEFAULT_STATE, JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
+  } catch {
+    return DEFAULT_STATE;
+  }
+}
+let state = { ...loadState(), rev: 0 };
+
+function setState(patch) {
+  state = { ...merge(state, patch), rev: state.rev + 1 };
   const msg = `data: ${JSON.stringify(state)}\n\n`;
   for (const res of listeners) res.write(msg);
+  const { rev, ...saved } = state;
+  fsp.mkdir(CACHE, { recursive: true })
+    .then(() => fsp.writeFile(STATE_FILE, JSON.stringify(saved)))
+    .catch((err) => console.warn(`could not save settings: ${err.message}`));
 }
 
 // ------------------------------------------------------------------- textures

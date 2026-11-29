@@ -160,12 +160,37 @@ test('shared state: validates patches and pushes them to listeners', async (t) =
   assert.equal(s.brightness, 0.3, 'brightness is clamped');
   assert.equal((await fetch(`${base}/api/log`, { method: 'POST', body: JSON.stringify({ msg: 'hi' }) })).status, 200);
 
+  s = await post({ surfaces: { floor: false, sky: false, wall: 'no' } });
+  assert.deepEqual(s.surfaces, { wall: true, floor: false, ceiling: true, furniture: true }, 'only known kinds, only booleans');
+
   s = await post({ styleId: 'nope' });
   assert.equal(s.styleId, 'ice', 'unknown styles are ignored');
   s = await post({ styleId: 'custom' });
   assert.equal(s.styleId, 'ice', 'custom needs a prompt');
   s = await post({ styleId: 'custom', prompt: 'coral reef' });
   assert.equal(s.styleId, 'custom');
+});
+
+test('settings survive a server restart', async (t) => {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'restyle-state-'));
+  t.after(() => fs.rmSync(cache, { recursive: true, force: true }));
+  const env = { SD_URL: 'http://127.0.0.1:9', CACHE_DIR: cache };
+  const post = (base, patch) => fetch(`${base}/api/state`, { method: 'POST', body: JSON.stringify(patch) });
+
+  const first = await boot(t, env);
+  await post(first, { styleId: 'custom', prompt: 'coral reef', opacity: 0.5, surfaces: { floor: false } });
+  for (let i = 0; i < 40 && !fs.existsSync(path.join(cache, 'state.json')); i++) await new Promise((r) => setTimeout(r, 50));
+
+  const { state } = await (await fetch(`${await boot(t, env)}/api/info`)).json();
+  assert.equal(state.styleId, 'custom');
+  assert.equal(state.prompt, 'coral reef');
+  assert.equal(state.opacity, 0.5);
+  assert.equal(state.surfaces.floor, false);
+
+  fs.writeFileSync(path.join(cache, 'state.json'), '{"styleId":"<script>","opacity":99,"surfaces":7}');
+  const { state: safe } = await (await fetch(`${await boot(t, env)}/api/info`)).json();
+  assert.equal(safe.styleId, 'cyberpunk', 'a tampered file is validated like any patch');
+  assert.equal(safe.opacity, 1);
 });
 
 test('static files cannot escape the web root', async (t) => {
