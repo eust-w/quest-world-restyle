@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startFakeA1111, startFakeComfy } from '../tools/fake-sd.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+let nextPort = 18080 + (process.pid % 500) * 4;
+
+/** Boot the real server against a given SD URL, with a throwaway texture cache. */
+async function boot(t, env) {
+  const port = (nextPort += 2);
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'restyle-cache-'));
+  const child = spawn(process.execPath, ['server/index.mjs'], {
+    cwd: ROOT, stdio: 'ignore',
+    env: { ...process.env, PORT: port, HTTPS_PORT: port + 1, CACHE_DIR: cache, ...env },
+  });
+  t.after(() => {
+    child.kill();
+    fs.rmSync(cache, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) {
+    try {
+      await fetch(`${base}/api/info`);
+      return base;
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  throw new Error('server did not start');
+}
+
+const isPng = (buf) => buf.subarray(1, 4).toString() === 'PNG';
+
+test('A1111: generates a tileable texture, then serves it from cache', async (t) => {
+  const fake = await startFakeA1111();
+  t.after(() => fake.server.closeAllConnections() || fake.server.close());
+  const base = await boot(t, { SD_URL: fake.url });
+
+  assert.equal((await (await fetch(`${base}/api/info`)).json()).backend, 'a1111');
+
+  const res = await fetch(`${base}/api/texture?style=cyberpunk&surface=floor`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-tileable'), '1');
+  assert.ok(isPng(Buffer.from(await res.arrayBuffer())));
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0].tiling, true);
+  assert.match(fake.calls[0].prompt, /cyberpunk.*floor surface.*seamless/);
+
+  await fetch(`${base}/api/texture?style=cyberpunk&surface=floor`);
+  assert.equal(fake.calls.length, 1, 'second request must hit the cache');
+
+  await fetch(`${base}/api/texture?style=cyberpunk&surface=floor&variant=1`);
+  assert.equal(fake.calls.length, 2, 'a new variant must regenerate');
+  assert.notEqual(fake.calls[0].seed, fake.calls[1].seed);
+});
+
+test('A1111: custom prompts and input validation', async (t) => {
+  const fake = await startFakeA1111();
+  t.after(() => fake.server.closeAllConnections() || fake.server.close());
+  const base = await boot(t, { SD_URL: fake.url });
+
+  const ok = await fetch(`${base}/api/texture?prompt=coral+reef&surface=wall`);
+  assert.equal(ok.status, 200);
+  assert.match(fake.calls[0].prompt, /^coral reef, wall surface/);
+  assert.equal((await fetch(`${base}/api/texture?style=cyberpunk&surface=sky`)).status, 400);
+  assert.equal((await fetch(`${base}/api/texture?surface=wall`)).status, 400);
+});
+
+test('ComfyUI: runs the workflow and marks the result non-tileable', async (t) => {
+  const fake = await startFakeComfy();
+  t.after(() => fake.server.closeAllConnections() || fake.server.close());
+  const base = await boot(t, { SD_URL: fake.url, SD_BACKEND: 'comfyui' });
+
+  const res = await fetch(`${base}/api/texture?style=castle&surface=wall`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-tileable'), '0');
+  assert.ok(isPng(Buffer.from(await res.arrayBuffer())));
+  assert.equal(fake.calls[0].prompt['4'].inputs.ckpt_name, 'fake.safetensors');
+});
+
+test('no backend: 503 so the client keeps its procedural textures', async (t) => {
+  const base = await boot(t, { SD_URL: 'http://127.0.0.1:9' });
+  assert.equal((await (await fetch(`${base}/api/info`)).json()).backend, null);
+  assert.equal((await fetch(`${base}/api/texture?style=cyberpunk&surface=wall`)).status, 503);
+});
+
+test('shared state: validates patches and pushes them to listeners', async (t) => {
+  const base = await boot(t, { SD_URL: 'http://127.0.0.1:9' });
+  const post = async (patch) => (await fetch(`${base}/api/state`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch),
+  })).json();
+
+  const events = await fetch(`${base}/api/events`);
+  const reader = events.body.getReader();
+  t.after(() => reader.cancel());
+  await reader.read(); // initial snapshot
+
+  let s = await post({ styleId: 'ice', opacity: 5 });
+  assert.equal(s.styleId, 'ice');
+  assert.equal(s.opacity, 1, 'opacity is clamped');
+  assert.match(new TextDecoder().decode((await reader.read()).value), /"styleId":"ice"/);
+
+  s = await post({ styleId: 'nope' });
+  assert.equal(s.styleId, 'ice', 'unknown styles are ignored');
+  s = await post({ styleId: 'custom' });
+  assert.equal(s.styleId, 'ice', 'custom needs a prompt');
+  s = await post({ styleId: 'custom', prompt: 'coral reef' });
+  assert.equal(s.styleId, 'custom');
+});
+
+test('static files cannot escape the web root', async (t) => {
+  const base = await boot(t, { SD_URL: 'http://127.0.0.1:9' });
+  assert.equal((await fetch(`${base}/`)).status, 200);
+  assert.equal((await fetch(`${base}/vendor/three/build/three.module.js`)).status, 200);
+  assert.notEqual((await fetch(`${base}/%2e%2e/package.json`)).status, 200);
+  assert.notEqual((await fetch(`${base}/vendor/three/%2e%2e/%2e%2e/package.json`)).status, 200);
+});

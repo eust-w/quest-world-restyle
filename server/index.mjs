@@ -1,0 +1,216 @@
+// quest-world-restyle server: static WebXR client + texture API + shared state.
+//   http://localhost:8080   desktop preview / remote control
+//   https://<lan-ip>:8443   open this in the Quest browser (WebXR needs HTTPS)
+
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import * as sd from './sd.mjs';
+import { STYLES, SURFACE_KINDS, NEGATIVE_PROMPT, buildPrompt } from './styles.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const WEB = path.join(ROOT, 'web');
+const VENDOR = path.join(ROOT, 'node_modules', 'three');
+const CACHE = process.env.CACHE_DIR ?? path.join(ROOT, '.cache', 'textures');
+const CERT = path.join(ROOT, '.cert');
+const HTTP_PORT = Number(process.env.PORT ?? 8080);
+const HTTPS_PORT = Number(process.env.HTTPS_PORT ?? 8443);
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml',
+};
+
+// ---------------------------------------------------------------- shared state
+// One style for everyone connected, so a desktop browser can drive the headset.
+let state = { styleId: STYLES[0].id, prompt: '', opacity: 0.9, keepOpenings: true, variant: 0, rev: 0 };
+const listeners = new Set();
+
+function setState(patch) {
+  const next = { ...state };
+  if (typeof patch.styleId === 'string' && (patch.styleId === 'custom' || STYLES.some((s) => s.id === patch.styleId))) {
+    next.styleId = patch.styleId;
+  }
+  if (typeof patch.prompt === 'string') next.prompt = patch.prompt.slice(0, 300);
+  if (Number.isFinite(patch.opacity)) next.opacity = Math.min(1, Math.max(0.1, patch.opacity));
+  if (typeof patch.keepOpenings === 'boolean') next.keepOpenings = patch.keepOpenings;
+  if (Number.isInteger(patch.variant)) next.variant = Math.max(0, patch.variant);
+  if (next.styleId === 'custom' && !next.prompt.trim()) next.styleId = state.styleId === 'custom' ? STYLES[0].id : state.styleId;
+  next.rev = state.rev + 1;
+  state = next;
+  const msg = `data: ${JSON.stringify(state)}\n\n`;
+  for (const res of listeners) res.write(msg);
+}
+
+// ------------------------------------------------------------------- textures
+let queue = Promise.resolve(); // SD handles one job at a time
+const inflight = new Map();
+
+async function texture(query) {
+  const surface = query.get('surface');
+  if (!SURFACE_KINDS.includes(surface)) return { status: 400, error: 'bad surface' };
+  const preset = STYLES.find((s) => s.id === query.get('style'));
+  const stylePrompt = preset?.prompt ?? query.get('prompt')?.trim().slice(0, 300);
+  if (!stylePrompt) return { status: 400, error: 'need style or prompt' };
+  const variant = Number.parseInt(query.get('variant') ?? '0', 10) || 0;
+
+  const prompt = buildPrompt(stylePrompt, surface);
+  const key = crypto.createHash('sha1').update(`${prompt}|${variant}|${sd.config.size}`).digest('hex');
+  const file = path.join(CACHE, `${key}.png`);
+  const meta = path.join(CACHE, `${key}.json`);
+
+  try {
+    const [png, info] = await Promise.all([fsp.readFile(file), fsp.readFile(meta, 'utf8')]);
+    return { status: 200, png, tileable: JSON.parse(info).tileable };
+  } catch { /* not cached */ }
+
+  const backend = await sd.detect();
+  if (!backend) return { status: 503, error: 'no Stable Diffusion backend reachable' };
+
+  if (!inflight.has(key)) {
+    const seed = Number.parseInt(key.slice(0, 8), 16); // deterministic per prompt+variant
+    const job = (queue = queue.catch(() => {}).then(async () => {
+      console.log(`[sd:${backend.kind}] ${prompt}`);
+      const out = await sd.generate(backend, { prompt, negative: NEGATIVE_PROMPT, seed });
+      await fsp.mkdir(CACHE, { recursive: true });
+      await fsp.writeFile(file, out.png);
+      await fsp.writeFile(meta, JSON.stringify({ prompt, backend: backend.kind, tileable: out.tileable }));
+      return out;
+    }));
+    inflight.set(key, job);
+    job.catch(() => {}).finally(() => inflight.delete(key));
+  }
+  try {
+    const out = await inflight.get(key);
+    return { status: 200, ...out };
+  } catch (err) {
+    console.error(`[sd] ${err.message}`);
+    return { status: 502, error: err.message };
+  }
+}
+
+// ----------------------------------------------------------------------- http
+function lanAddresses() {
+  return Object.values(os.networkInterfaces()).flat()
+    .filter((a) => a && a.family === 'IPv4' && !a.internal).map((a) => a.address);
+}
+
+function send(res, status, body, headers = {}) {
+  const isJson = !Buffer.isBuffer(body) && typeof body !== 'string';
+  res.writeHead(status, {
+    'content-type': isJson ? 'application/json' : 'text/plain; charset=utf-8',
+    'cache-control': 'no-store', ...headers,
+  });
+  res.end(isJson ? JSON.stringify(body) : body);
+}
+
+async function readJson(req) {
+  let raw = '';
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > 10_000) throw new Error('body too large');
+  }
+  return JSON.parse(raw || '{}');
+}
+
+async function api(req, res, url) {
+  const route = `${req.method} ${url.pathname}`;
+  if (route === 'GET /api/info') {
+    const backend = await sd.detect();
+    return send(res, 200, {
+      styles: STYLES, state, backend: backend?.kind ?? null,
+      questUrls: lanAddresses().map((ip) => `https://${ip}:${HTTPS_PORT}`),
+    });
+  }
+  if (route === 'POST /api/state') {
+    setState(await readJson(req));
+    return send(res, 200, state);
+  }
+  if (route === 'GET /api/events') {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+    res.write(`data: ${JSON.stringify(state)}\n\n`);
+    listeners.add(res);
+    req.on('close', () => listeners.delete(res));
+    return;
+  }
+  if (route === 'GET /api/texture') {
+    const out = await texture(url.searchParams);
+    if (out.status !== 200) return send(res, out.status, { error: out.error });
+    return send(res, 200, out.png, { 'content-type': 'image/png', 'x-tileable': out.tileable ? '1' : '0' });
+  }
+  send(res, 404, { error: 'not found' });
+}
+
+async function serveStatic(res, pathname) {
+  let base = WEB;
+  let rel = decodeURIComponent(pathname);
+  if (rel.startsWith('/vendor/three/')) {
+    base = VENDOR;
+    rel = rel.slice('/vendor/three'.length);
+  }
+  if (rel.endsWith('/')) rel += 'index.html';
+  const file = path.join(base, rel);
+  if (!file.startsWith(base + path.sep)) return send(res, 403, 'forbidden');
+  try {
+    const data = await fsp.readFile(file);
+    send(res, 200, data, { 'content-type': MIME[path.extname(file)] ?? 'application/octet-stream' });
+  } catch {
+    send(res, 404, 'not found');
+  }
+}
+
+async function handler(req, res) {
+  try {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname.startsWith('/api/')) await api(req, res, url);
+    else if (req.method === 'GET') await serveStatic(res, url.pathname);
+    else send(res, 405, 'method not allowed');
+  } catch (err) {
+    if (!res.headersSent) send(res, 400, { error: err.message });
+    else res.end();
+  }
+}
+
+// WebXR requires a secure context, and the Quest reaches us over the LAN, so we
+// serve HTTPS with a self-signed certificate (accept the warning once on the headset).
+function ensureCert() {
+  const key = path.join(CERT, 'key.pem');
+  const cert = path.join(CERT, 'cert.pem');
+  const ips = ['127.0.0.1', ...lanAddresses()];
+  const stamp = path.join(CERT, 'ips.txt');
+  const fresh = fs.existsSync(key) && fs.existsSync(cert) &&
+    fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === ips.join(',');
+  if (!fresh) {
+    fs.mkdirSync(CERT, { recursive: true });
+    const cnf = path.join(CERT, 'openssl.cnf');
+    fs.writeFileSync(cnf, [
+      '[req]', 'distinguished_name=dn', 'x509_extensions=v3', 'prompt=no',
+      '[dn]', 'CN=quest-world-restyle',
+      '[v3]', `subjectAltName=DNS:localhost,${ips.map((ip) => `IP:${ip}`).join(',')}`,
+    ].join('\n'));
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
+      '-keyout', key, '-out', cert, '-config', cnf], { stdio: 'ignore' });
+    fs.writeFileSync(stamp, ips.join(','));
+  }
+  return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
+}
+
+http.createServer(handler).listen(HTTP_PORT, () => {
+  console.log(`Desktop preview / remote control:  http://localhost:${HTTP_PORT}`);
+});
+try {
+  https.createServer(ensureCert(), handler).listen(HTTPS_PORT, () => {
+    for (const ip of lanAddresses()) console.log(`Open in the Quest browser:         https://${ip}:${HTTPS_PORT}`);
+  });
+} catch (err) {
+  console.warn(`HTTPS disabled (${err.message}). The Quest needs HTTPS; install openssl or use a tunnel.`);
+}
+sd.detect().then((b) => console.log(b
+  ? `Stable Diffusion: ${b.kind} at ${b.url}`
+  : 'Stable Diffusion: not reachable — clients fall back to procedural textures (retrying on demand).'));

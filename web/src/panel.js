@@ -1,0 +1,132 @@
+// In-headset control panel: a canvas-textured quad you point at with a controller.
+// (WebXR on Quest has no DOM overlay, so the UI has to live in the 3D scene.)
+
+import * as THREE from 'three';
+
+const W = 1024, H = 640;
+const FONT = '"Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif';
+
+const keyOf = (b) => (b && !b.passive ? `${b.action}:${b.arg}` : null);
+
+export class Panel {
+  /** @param {(action: string, arg?: any) => void} onAction */
+  constructor(onAction) {
+    this.onAction = onAction;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = W;
+    this.canvas.height = H;
+    this.ctx = this.canvas.getContext('2d');
+    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.56, 0.56 * H / W),
+      new THREE.MeshBasicMaterial({ map: this.texture, transparent: true }),
+    );
+    this.mesh.renderOrder = 100;
+    this.buttons = [];
+    this.hoverKey = null;
+    this.model = { styles: [], state: {}, status: '', canScan: false };
+  }
+
+  set(model) {
+    Object.assign(this.model, model);
+    this.draw();
+  }
+
+  /** Put the panel in front of the viewer, slightly below eye level, facing them. */
+  placeInFrontOf(camera) {
+    const pos = new THREE.Vector3(), dir = new THREE.Vector3();
+    camera.getWorldPosition(pos);
+    camera.getWorldDirection(dir);
+    dir.y = 0;
+    if (dir.lengthSq() < 1e-6) dir.set(0, 0, -1);
+    dir.normalize();
+    this.mesh.position.copy(pos).addScaledVector(dir, 0.75).add(new THREE.Vector3(0, -0.18, 0));
+    this.mesh.lookAt(pos.x, this.mesh.position.y + 0.25, pos.z);
+    this.mesh.visible = true;
+  }
+
+  #layout() {
+    const { styles, state, canScan } = this.model;
+    const buttons = [];
+    const cols = 4, gap = 14, bw = (W - 40 - gap * (cols - 1)) / cols, bh = 104;
+    const items = [...styles];
+    if (state.prompt) items.push({ id: 'custom', name: `自定义：${state.prompt}`, accent: '#ffffff' });
+    items.slice(0, 12).forEach((s, i) => {
+      buttons.push({
+        x: 20 + (i % cols) * (bw + gap), y: 96 + Math.floor(i / cols) * (bh + gap), w: bw, h: bh,
+        label: s.name, accent: s.accent, active: state.styleId === s.id, action: 'style', arg: s.id,
+      });
+    });
+    const y = H - 156, h = 108;
+    const row = [
+      { w: 110, label: '−', action: 'opacity', arg: -0.1 },
+      { w: 190, label: `覆盖 ${Math.round((state.opacity ?? 1) * 100)}%`, passive: true },
+      { w: 110, label: '+', action: 'opacity', arg: 0.1 },
+      { w: 210, label: state.keepOpenings ? '门窗：保留' : '门窗：覆盖', action: 'openings' },
+      { w: 160, label: '换一版', action: 'reroll' },
+      { w: 160, label: canScan ? '扫描房间' : '收起', action: canScan ? 'scan' : 'hide' },
+    ];
+    let x = 20;
+    for (const b of row) {
+      buttons.push({ ...b, x, y, h });
+      x += b.w + 9;
+    }
+    return buttons;
+  }
+
+  draw() {
+    const { ctx } = this;
+    this.buttons = this.#layout();
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(14,16,24,0.92)';
+    ctx.beginPath(); ctx.roundRect(0, 0, W, H, 36); ctx.fill();
+
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff';
+    ctx.font = `600 40px ${FONT}`;
+    ctx.fillText('现实换皮', 28, 50);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#9aa3b8';
+    ctx.font = `26px ${FONT}`;
+    ctx.fillText(this.model.status, W - 28, 52, W - 260);
+
+    ctx.textAlign = 'center';
+    for (const b of this.buttons) {
+      const hovered = this.hoverKey === keyOf(b);
+      ctx.fillStyle = b.passive ? 'rgba(0,0,0,0)' : b.active ? '#2f6bff' : hovered ? '#3a4158' : '#232838';
+      ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 18); ctx.fill();
+      if (b.accent) {
+        ctx.fillStyle = b.accent;
+        ctx.beginPath(); ctx.roundRect(b.x + 14, b.y + b.h - 18, b.w - 28, 6, 3); ctx.fill();
+      }
+      ctx.fillStyle = '#fff';
+      ctx.font = `${b.label.length === 1 ? 52 : 30}px ${FONT}`;
+      ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 - (b.accent ? 6 : 0), b.w - 20);
+    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#6f7890';
+    ctx.font = `20px ${FONT}`;
+    ctx.fillText('扳机：选择   侧握键：呼出 / 收起面板', 28, H - 14);
+    this.texture.needsUpdate = true;
+  }
+
+  #buttonAt(uv) {
+    const x = uv.x * W, y = (1 - uv.y) * H;
+    return this.buttons.find((b) => !b.passive && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) ?? null;
+  }
+
+  /** Feed the nearest ray hit on the panel (or null) each frame, for hover feedback. */
+  pointer(uv) {
+    const key = keyOf(uv ? this.#buttonAt(uv) : null);
+    if (key === this.hoverKey) return;
+    this.hoverKey = key;
+    this.draw();
+  }
+
+  click(uv) {
+    const hit = this.#buttonAt(uv);
+    if (hit) this.onAction(hit.action, hit.arg);
+  }
+}

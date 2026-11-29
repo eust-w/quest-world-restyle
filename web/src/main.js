@@ -1,0 +1,280 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Skin } from './skin.js';
+import { Panel } from './panel.js';
+import { xrSurfaces, mockRoomSurfaces } from './surfaces.js';
+
+const $ = (id) => document.getElementById(id);
+
+// ------------------------------------------------------------------ renderer
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setClearColor(0x000000, 0); // alpha 0 = passthrough shows through
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+$('stage').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 50);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x9090a0, 2.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(1, 3, 2);
+scene.add(sun);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+function resetDesktopCamera() {
+  camera.position.set(1.9, 1.6, 1.7);
+  controls.target.set(-0.4, 1.1, -0.8);
+  controls.update();
+}
+resetDesktopCamera();
+
+function resize() {
+  if (renderer.xr.isPresenting) return;
+  const { clientWidth: w, clientHeight: h } = $('stage');
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+// ------------------------------------------------------------- state + skin
+let styles = [];
+let state = { styleId: null, prompt: '', opacity: 0.9, keepOpenings: true, variant: 0 };
+let styleKey = null;
+let statusText = '';
+let session = null;
+let scanUsed = false;
+let canScan = false;
+
+const STATUS = {
+  generating: (s) => `AI 生成中 ${s.done}/${s.total}`,
+  ai: () => 'AI 贴图已就绪',
+  offline: () => '未连接 Stable Diffusion · 使用程序化贴图',
+  error: (s) => `SD 出错：${s.message}`,
+};
+
+const skin = new Skin(renderer, (s) => {
+  statusText = STATUS[s.phase](s);
+  refreshUi();
+});
+scene.add(skin.group);
+
+function resolveStyle(s) {
+  if (s.styleId === 'custom') return { id: `custom:${s.prompt}`, prompt: s.prompt };
+  return styles.find((x) => x.id === s.styleId) ?? styles[0];
+}
+
+function applyState(next) {
+  state = next;
+  const key = `${next.styleId}|${next.styleId === 'custom' ? next.prompt : ''}|${next.variant}`;
+  if (key !== styleKey) {
+    styleKey = key;
+    skin.setStyle(resolveStyle(next), next.variant);
+  }
+  skin.setOpacity(next.opacity);
+  skin.setKeepOpenings(next.keepOpenings);
+  refreshUi();
+}
+
+// Apply locally first (works even if the server hiccups), then share with every
+// other connected client. Echoes are ignored while our own update is in flight.
+let pending = 0;
+async function pushState(patch) {
+  applyState({ ...state, ...patch });
+  pending++;
+  try {
+    const res = await fetch('/api/state', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch),
+    });
+    const confirmed = await res.json();
+    if (pending === 1 && res.ok) applyState(confirmed);
+  } catch { /* offline: keep the local state */ } finally {
+    pending--;
+  }
+}
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+function act(action, arg) {
+  if (action === 'style') pushState({ styleId: arg });
+  else if (action === 'opacity') pushState({ opacity: clamp(Math.round((state.opacity + arg) * 10) / 10, 0.1, 1) });
+  else if (action === 'openings') pushState({ keepOpenings: !state.keepOpenings });
+  else if (action === 'reroll') pushState({ variant: state.variant + 1 });
+  else if (action === 'hide') panel.mesh.visible = false;
+  else if (action === 'scan') {
+    scanUsed = true; // the browser allows one room capture per session
+    session?.initiateRoomCapture?.().catch((err) => console.warn('room capture failed', err));
+    refreshUi();
+  }
+}
+
+// ------------------------------------------------------------------- 2D page
+function refreshUi() {
+  $('status').textContent = statusText;
+  for (const btn of $('styles').children) btn.classList.toggle('active', btn.dataset.id === state.styleId);
+  $('opacity').value = state.opacity;
+  $('opacity-value').textContent = `${Math.round(state.opacity * 100)}%`;
+  $('openings').checked = state.keepOpenings;
+  if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
+  panel.set({ styles, state, status: statusText, canScan });
+}
+
+function buildUi() {
+  for (const s of styles) {
+    const btn = document.createElement('button');
+    btn.textContent = s.name;
+    btn.dataset.id = s.id;
+    btn.style.setProperty('--accent', s.accent);
+    btn.onclick = () => act('style', s.id);
+    $('styles').appendChild(btn);
+  }
+  const custom = document.createElement('button');
+  custom.textContent = '自定义';
+  custom.dataset.id = 'custom';
+  custom.onclick = applyPrompt;
+  $('styles').appendChild(custom);
+
+  $('prompt-form').onsubmit = (e) => {
+    e.preventDefault();
+    applyPrompt();
+  };
+  $('opacity').oninput = (e) => pushState({ opacity: Number(e.target.value) });
+  $('openings').onchange = (e) => pushState({ keepOpenings: e.target.checked });
+  $('reroll').onclick = () => act('reroll');
+  $('enter').onclick = enterAR;
+}
+
+function applyPrompt() {
+  const prompt = $('prompt').value.trim();
+  if (!prompt) return $('prompt').focus();
+  pushState({ prompt, styleId: 'custom' });
+}
+
+// ------------------------------------------------------------- in-headset UI
+const panel = new Panel(act);
+panel.mesh.visible = false;
+scene.add(panel.mesh);
+
+const raycaster = new THREE.Raycaster();
+function panelHit(controller) {
+  if (!panel.mesh.visible || !controller.visible) return null;
+  raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).transformDirection(controller.matrixWorld);
+  return raycaster.intersectObject(panel.mesh)[0] ?? null;
+}
+
+const rayGeometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]);
+const controllers = [0, 1].map((i) => {
+  const c = renderer.xr.getController(i);
+  const ray = new THREE.Line(rayGeometry, new THREE.LineBasicMaterial({ color: 0xffffff }));
+  ray.scale.z = 1.5;
+  c.add(ray);
+  c.addEventListener('selectstart', () => {
+    const hit = panelHit(c);
+    if (hit) panel.click(hit.uv);
+  });
+  c.addEventListener('squeezestart', () => {
+    if (panel.mesh.visible) panel.mesh.visible = false;
+    else panel.placeInFrontOf(camera);
+  });
+  scene.add(c);
+  return c;
+});
+
+// ------------------------------------------------------------------------ XR
+let placePanel = false;
+let sessionStart = 0;
+
+async function enterAR() {
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: ['plane-detection', 'mesh-detection'],
+    });
+  } catch (err) {
+    $('xr-note').textContent = `无法进入 AR：${err.message}`;
+    return;
+  }
+  controls.enabled = false;
+  scanUsed = false;
+  placePanel = true;
+  sessionStart = performance.now();
+  session.addEventListener('end', () => {
+    session = null;
+    canScan = false;
+    panel.mesh.visible = false;
+    controls.enabled = true;
+    resetDesktopCamera();
+    resize();
+  });
+  await renderer.xr.setSession(session);
+}
+
+const FALLBACK_FLOOR = {
+  id: 'fallback-floor', label: 'floor', version: 0, matrix: new THREE.Matrix4().toArray(),
+  polygon: [{ x: -3, z: -3 }, { x: 3, z: -3 }, { x: 3, z: 3 }, { x: -3, z: 3 }],
+};
+const mockRoom = mockRoomSurfaces();
+const DEBUG_PANEL = new URLSearchParams(location.search).has('panel');
+
+function xrFrame(frame) {
+  const surfaces = xrSurfaces(frame, renderer.xr.getReferenceSpace());
+  // No room data (Space Setup not done, or permission denied): skin at least the
+  // floor, and after a grace period offer to launch the system room scan.
+  const empty = surfaces.length === 0;
+  skin.sync(empty ? [FALLBACK_FLOOR] : surfaces);
+  const offerScan = empty && !scanUsed && performance.now() - sessionStart > 3000 &&
+    typeof session.initiateRoomCapture === 'function';
+  if (offerScan !== canScan) {
+    canScan = offerScan;
+    refreshUi();
+  }
+
+  if (placePanel) {
+    placePanel = false;
+    panel.placeInFrontOf(camera);
+  }
+  const hits = controllers.map(panelHit).filter(Boolean).sort((a, b) => a.distance - b.distance);
+  panel.pointer(hits[0]?.uv ?? null);
+}
+
+let lastTime = performance.now();
+renderer.setAnimationLoop((_, frame) => {
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - lastTime) / 1000);
+  lastTime = now;
+  if (frame && session) xrFrame(frame);
+  else {
+    skin.sync(mockRoom);
+    controls.update();
+    if (DEBUG_PANEL) panel.placeInFrontOf(camera); // ?panel — inspect the headset UI on desktop
+  }
+  skin.update(dt);
+  renderer.render(scene, camera);
+});
+
+// ---------------------------------------------------------------------- boot
+async function boot() {
+  const info = await (await fetch('/api/info')).json();
+  styles = info.styles;
+  buildUi();
+  applyState(info.state);
+  $('quest-url').textContent = info.questUrls[0] ?? '（未找到局域网地址）';
+
+  new EventSource('/api/events').onmessage = (e) => {
+    if (pending === 0) applyState(JSON.parse(e.data));
+  };
+
+  const supported = await navigator.xr?.isSessionSupported?.('immersive-ar').catch(() => false);
+  $('enter').disabled = !supported;
+  $('xr-note').textContent = supported
+    ? '戴好头显后点击进入。首次使用请先在 设置 → 物理空间 → 空间设置 里录入房间。'
+    : !isSecureContext
+      ? '此页面不是 HTTPS，WebXR 不可用。请在 Quest 浏览器打开上面的 https 地址。'
+      : '当前浏览器不支持 WebXR AR —— 这里是桌面预览（模拟房间），可用来试风格和遥控头显。';
+}
+boot().catch((err) => {
+  $('status').textContent = `启动失败：${err.message}`;
+});

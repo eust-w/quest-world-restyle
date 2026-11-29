@@ -1,0 +1,15 @@
+{
+  "name": "quest-world-restyle",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI reality restyling for Meta Quest (WebXR)",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node --test test/*.test.mjs",
+    "fake-sd": "node tools/fake-sd.mjs"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  }
+}

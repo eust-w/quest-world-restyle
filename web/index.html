@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>现实换皮 · Quest World Restyle</title>
+  <script type="importmap">
+    { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body { display: flex; font: 15px/1.5 system-ui, "PingFang SC", sans-serif; color: #e8eaf2; background: #0e1018; }
+    aside { width: 340px; flex: none; padding: 20px; overflow-y: auto; background: #151824; }
+    h1 { margin: 0 0 2px; font-size: 22px; }
+    h2 { margin: 22px 0 8px; font-size: 13px; font-weight: 600; color: #8a93ab; letter-spacing: .04em; }
+    p { margin: 6px 0; color: #9aa3b8; font-size: 13px; }
+    #status { color: #7fd1a0; min-height: 1.5em; }
+    button, input[type=text] { font: inherit; color: inherit; border: 0; border-radius: 10px; }
+    button { padding: 10px 12px; background: #232838; cursor: pointer; }
+    button:hover:not(:disabled) { background: #30374d; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    #enter { width: 100%; padding: 14px; font-size: 17px; font-weight: 600; background: #2f6bff; }
+    #enter:hover:not(:disabled) { background: #4a7fff; }
+    #styles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    #styles button { border-bottom: 3px solid var(--accent, #666); text-align: left; }
+    #styles button.active { background: #2f6bff; }
+    form { display: flex; gap: 8px; }
+    input[type=text] { flex: 1; min-width: 0; padding: 10px 12px; background: #0e1018; outline: 1px solid #2a3044; }
+    input[type=range] { width: 100%; }
+    label { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+    code { color: #cfe0ff; word-break: break-all; }
+    /* The stage background stands in for the real world seen through passthrough. */
+    #stage { flex: 1; min-width: 0; position: relative;
+      background: repeating-conic-gradient(#6d7079 0 25%, #7b7e87 0 50%) 0 0 / 48px 48px; }
+    #stage canvas { display: block; }
+    #legend { position: absolute; left: 12px; bottom: 10px; padding: 4px 10px; border-radius: 8px;
+      background: rgba(0,0,0,.55); font-size: 12px; pointer-events: none; }
+    @media (max-width: 720px) { body { flex-direction: column; } aside { width: auto; } #stage { min-height: 50vh; } }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>现实换皮</h1>
+    <p id="status">加载中…</p>
+
+    <button id="enter" disabled>进入 AR 换皮</button>
+    <p id="xr-note"></p>
+
+    <h2>风格</h2>
+    <div id="styles"></div>
+
+    <h2>自定义风格（英文提示词效果更好）</h2>
+    <form id="prompt-form">
+      <input id="prompt" type="text" maxlength="300" placeholder="例如 underwater coral reef">
+      <button>生成</button>
+    </form>
+
+    <h2>覆盖强度 <span id="opacity-value"></span></h2>
+    <input id="opacity" type="range" min="0.1" max="1" step="0.05">
+    <label><input id="openings" type="checkbox"> 门窗保留真实画面</label>
+    <button id="reroll">换一版贴图</button>
+
+    <h2>在 Quest 上打开</h2>
+    <p>头显与电脑连同一 Wi-Fi，在 Quest 浏览器访问：<br><code id="quest-url"></code><br>
+      首次会提示证书不受信任，点「高级 → 继续前往」。在这个页面改风格，头显里会同步变化。</p>
+  </aside>
+  <main id="stage"><div id="legend">灰色棋盘格 = 透视看到的真实世界</div></main>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
