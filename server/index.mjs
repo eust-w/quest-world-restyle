@@ -52,6 +52,18 @@ function setState(patch) {
 
 // ------------------------------------------------------------------- textures
 let queue = Promise.resolve(); // SD handles one job at a time
+
+// The cloud API costs money per image and this server is reachable by everything
+// on the LAN, so paid generations are capped. Cache hits and local SD are free.
+const API_MAX_PER_HOUR = Number(process.env.IMAGE_API_MAX_PER_HOUR ?? 80);
+const spent = [];
+function spendBudget() {
+  const cutoff = Date.now() - 3_600_000;
+  while (spent.length && spent[0] < cutoff) spent.shift();
+  if (spent.length >= API_MAX_PER_HOUR) return false;
+  spent.push(Date.now());
+  return true;
+}
 const inflight = new Map();
 
 async function texture(query) {
@@ -74,6 +86,9 @@ async function texture(query) {
 
   const backend = await sd.detect();
   if (!backend) return { status: 503, error: 'no image backend reachable' };
+  if (backend.kind === 'api' && !inflight.has(key) && !spendBudget()) {
+    return { status: 429, error: `cloud generation limit reached (${API_MAX_PER_HOUR} images per hour)` };
+  }
 
   if (!inflight.has(key)) {
     const seed = Number.parseInt(key.slice(0, 8), 16); // deterministic per prompt+variant
@@ -198,9 +213,29 @@ async function serveStatic(res, pathname) {
   }
 }
 
+/**
+ * Why an API request should be refused, or null. The API changes shared state and
+ * can spend money, and browsers will happily send requests to a LAN server from
+ * any web page, so only our own pages may call it:
+ *  - Sec-Fetch-Site rejects requests initiated by other sites (<img>, fetch, forms);
+ *  - the Host allow-list defeats DNS rebinding, where a hostile domain is pointed
+ *    at this machine so that its pages count as "same-origin".
+ * Non-browser clients (curl, tests) send neither header and are let through.
+ */
+function refusal(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return 'cross-site request';
+  const host = (req.headers.host ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  const allowed = ['localhost', '127.0.0.1', '::1', os.hostname(), LOCAL_NAME, ...lanAddresses()];
+  if (!allowed.some((name) => name && name.toLowerCase() === host)) return `unexpected Host "${host}"`;
+  return null;
+}
+
 async function handler(req, res) {
   try {
     const url = new URL(req.url, 'http://x');
+    const refused = url.pathname.startsWith('/api/') && refusal(req);
+    if (refused) return send(res, 403, { error: refused });
     if (url.pathname.startsWith('/api/')) await api(req, res, url);
     else if (req.method === 'GET') await serveStatic(res, url.pathname);
     else send(res, 405, 'method not allowed');

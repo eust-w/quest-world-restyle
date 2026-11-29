@@ -153,6 +153,7 @@ export class Skin {
     if (generation !== this.generation) return;
     if (!failed) this.onStatus({ phase: 'ai' });
     else if (failed.status === 503) this.onStatus({ phase: 'offline' });
+    else if (failed.status === 429) this.onStatus({ phase: 'limited' });
     else this.onStatus({ phase: 'error', message: failed.message });
   }
 }

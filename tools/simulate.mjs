@@ -26,7 +26,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'restyle-sim-'));
 // Everything here runs in the browser. `__sim` is exposed by main.js under ?emulate.
 function installDriver() {
   const s = window.__sim, T = s.THREE, device = s.device;
-  const hand = device.controllers.right;
+  let mode = 'controller';
+  let hand = device.controllers.right; // the tracked input we aim and press with: controller or bare hand
   const FORWARD = new T.Vector3(0, 0, -1);
   const HAND_OFFSET = { right: new T.Vector3(0.22, -0.22, -0.38), left: new T.Vector3(-0.22, -0.3, -0.3) };
   let yaw = 0, pitch = 0;
@@ -54,9 +55,11 @@ function installDriver() {
     for (const side of ['left', 'right']) {
       const pos = HAND_OFFSET[side].clone().applyQuaternion(body).add(device.position);
       device.controllers[side].position.set(pos.x, pos.y, pos.z);
+      device.hands[side].position.set(pos.x, pos.y, pos.z);
     }
     const lq = new T.Quaternion().setFromEuler(new T.Euler(-0.5, y, 0, 'YXZ')); // left hand rests, pointing down
     device.controllers.left.quaternion.set(lq.x, lq.y, lq.z, lq.w);
+    device.hands.left.quaternion.set(lq.x, lq.y, lq.z, lq.w);
   }
 
   /** Turn the head (degrees). The hands come along. */
@@ -92,10 +95,21 @@ function installDriver() {
     }
   }
 
+  /** Put the controllers down and use bare hands (or pick them back up). */
+  async function useInput(next) {
+    mode = next;
+    device.primaryInputMode = next;
+    hand = next === 'hand' ? device.hands.right : device.controllers.right;
+    poseBody(yaw, pitch);
+    await frames(8);
+  }
+
+  /** Pull the trigger / squeeze the grip; with bare hands, "trigger" is a pinch. */
   async function press(button, hold = 5) {
-    hand.updateButtonValue(button, 1);
+    const set = (v) => (mode === 'hand' ? hand.updatePinchValue(v) : hand.updateButtonValue(button, v));
+    set(1);
     await frames(hold);
-    hand.updateButtonValue(button, 0);
+    set(0);
     await frames(hold);
   }
 
@@ -143,6 +157,7 @@ function installDriver() {
       openingsAreHoles: openings.length > 0 && openings.every((e) => e.mesh.material === s.skin.hole),
       manual: { phase: s.manual.phase, corners: s.manual.corners.length, height: s.manual.height, surfaces: s.manual.room?.length ?? 0 },
       focused: document.activeElement?.id ?? null,
+      inputs: [...(s.getSession()?.inputSources ?? [])].map((i) => `${i.handedness} ${i.hand ? 'hand' : 'controller'}`),
       // Mean brightness (0-255) of each kind's current texture: catches blank textures.
       luma: Object.fromEntries(Object.entries(s.skin.materials).map(([kind, mat]) => {
         const c = document.createElement('canvas');
@@ -174,7 +189,7 @@ function installDriver() {
   }
 
   poseBody(0, 0);
-  window.__drive = { frames, look, aim, aimXYZ, press, click, aimAndPull, snapshot, caption };
+  window.__drive = { frames, look, aim, aimXYZ, useInput, press, click, aimAndPull, snapshot, caption };
 }
 
 // --------------------------------------------------------------------- runner
@@ -349,13 +364,47 @@ try {
   s = await snap();
   check('the typed prompt becomes the active custom style',
     s.state.styleId === 'custom' && s.state.prompt === 'underwater coral reef', `${s.state.styleId}: ${s.state.prompt}`);
+  // ---- 7. bare hands: pinch instead of trigger
+  await say('放下手柄，徒手操作：手指捏合等同于扳机');
+  await drive('useInput', 'hand');
+  s = await snap();
+  check('switching to hand tracking reports hands as input sources',
+    s.inputs.length === 2 && s.inputs.every((i) => i.endsWith('hand')), s.inputs.join(', '));
+  await drive('click', 'style', 'jungle');
+  s = await snap();
+  check('a pinch on the panel selects a style', s.state.styleId === 'jungle');
+  await pause(900);
   await drive('click', 'hide');
+  s = await snap();
+  check('a pinch on "hide" hides the panel', !s.panel.visible);
   await drive('look', 40, -5, 1100);
   await drive('look', -35, -5, 1500);
   await drive('look', 0, 0, 800);
-  await pause(600);
+  await drive('press', 'trigger');
+  s = await snap();
+  check('a pinch brings the hidden panel back (hands have no grip button)', s.panel.visible && Math.abs(s.panel.offAxis) < 5);
+  await say('徒手也能手动标定房间');
+  await drive('click', 'manual');
+  const tri = [[-1.2, -1.5], [1.2, -1.5], [0, 1.2]];
+  for (const [x, z] of tri) {
+    await drive('look', yawTo(x, z), -28, 700);
+    await drive('aimAndPull', x, 0, z);
+  }
+  await drive('look', yawTo(...tri[0]), -28, 800);
+  await drive('aimAndPull', tri[0][0], 0, tri[0][1]);
+  await drive('look', 0, 12, 800);
+  await drive('aimAndPull', 0, 2.3, -1.5, 800);
+  s = await snap();
+  check('pinches alone can mark a room',
+    s.manual.phase === 'idle' && s.manual.surfaces === 5 && Math.abs(s.manual.height - 2.3) < 0.05,
+    `height ${s.manual.height.toFixed(2)} m, ${s.manual.surfaces} surfaces`);
+  await drive('look', 0, 0, 600);
+  await pause(900);
+  await drive('click', 'manual'); // clear it again
+  await drive('click', 'hide');
+  await pause(500);
 
-  // ---- 7. leave
+  // ---- 8. leave
   await page.evaluate(() => window.__sim.getSession().end());
   await page.waitForFunction(() => !window.__sim.getSession(), null, { timeout: 5000 });
   s = await snap();

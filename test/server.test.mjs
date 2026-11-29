@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -101,6 +102,36 @@ test('cloud API: used when only a key is configured; key errors surface as 502',
   const err = await fetch(`${bad}/api/texture?style=ice&surface=wall`);
   assert.equal(err.status, 502);
   assert.doesNotMatch(await err.text(), /wrong/, 'the key must not leak into errors');
+});
+
+test('cloud API: paid generations are capped per hour, cache hits stay free', async (t) => {
+  const fake = await startFakeImagesApi();
+  t.after(() => fake.server.closeAllConnections() || fake.server.close());
+  const base = await boot(t, {
+    SD_URL: 'http://127.0.0.1:9', IMAGE_API_URL: `${fake.url}/v1`, IMAGE_API_KEY: 'test-key', IMAGE_API_MAX_PER_HOUR: '2',
+  });
+  const get = (surface) => fetch(`${base}/api/texture?style=ice&surface=${surface}`).then((r) => r.status);
+  assert.equal(await get('wall'), 200);
+  assert.equal(await get('floor'), 200);
+  assert.equal(await get('ceiling'), 429, 'the third paid image is refused');
+  assert.equal(await get('wall'), 200, 'cached textures are still served');
+  assert.equal(fake.calls.length, 2);
+});
+
+test('API refuses cross-site requests and unexpected Host headers', async (t) => {
+  const base = await boot(t, { SD_URL: 'http://127.0.0.1:9' });
+  const { port } = new URL(base);
+  // Raw request: fetch() will not let us set Host or Sec-Fetch-* headers.
+  const status = (headers, path = '/api/info') => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path, headers }, (res) => resolve(res.resume().statusCode)).on('error', reject);
+  });
+  assert.equal(await status({}), 200);
+  assert.equal(await status({ 'sec-fetch-site': 'same-origin' }), 200);
+  assert.equal(await status({ 'sec-fetch-site': 'none' }), 200, 'typing the URL into the address bar');
+  assert.equal(await status({ 'sec-fetch-site': 'cross-site' }), 403, 'another website calling us');
+  assert.equal(await status({ 'sec-fetch-site': 'same-site' }), 403);
+  assert.equal(await status({ host: `evil.example:${port}` }), 403, 'DNS rebinding');
+  assert.equal(await status({ host: `evil.example:${port}` }, '/'), 200, 'static pages carry nothing sensitive');
 });
 
 test('no backend: 503 so the client keeps its procedural textures', async (t) => {
