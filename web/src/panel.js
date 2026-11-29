@@ -25,7 +25,7 @@ export class Panel {
     this.mesh.renderOrder = 100;
     this.buttons = [];
     this.hoverKey = null;
-    this.model = { styles: [], state: {}, status: '', canScan: false, canType: false, diag: '' };
+    this.model = { styles: [], state: {}, status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
   }
 
   set(model) {
@@ -47,7 +47,7 @@ export class Panel {
   }
 
   #layout() {
-    const { styles, state, canScan, canType } = this.model;
+    const { styles, state, canScan, canType, hasManualRoom } = this.model;
     const buttons = [];
     const cols = 4, gap = 14, bw = (W - 40 - gap * (cols - 1)) / cols, bh = 104;
     const items = [...styles];
@@ -73,10 +73,11 @@ export class Panel {
         { w: 100, label: '+', action: 'brightness', arg: 0.1 },
       ]],
       [H - 156, [
-        { w: 250, label: state.keepOpenings ? '门窗：保留' : '门窗：覆盖', action: 'openings' },
-        { w: 220, label: '换一版', action: 'reroll' },
-        ...(canScan ? [{ w: 220, label: '扫描房间', action: 'scan' }] : []),
-        { w: 220, label: '收起', action: 'hide' },
+        { w: 220, label: state.keepOpenings ? '门窗：保留' : '门窗：覆盖', action: 'openings' },
+        { w: 170, label: '换一版', action: 'reroll' },
+        { w: 190, label: hasManualRoom ? '清除标定' : '手动标定', action: 'manual' },
+        ...(canScan ? [{ w: 190, label: '扫描房间', action: 'scan' }] : []),
+        { w: 150, label: '收起', action: 'hide' },
       ]],
     ];
     for (const [y, row] of rows) {

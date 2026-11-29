@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Skin } from './skin.js';
 import { Panel } from './panel.js';
 import { xrSurfaces, mockRoomSurfaces } from './surfaces.js';
+import { ManualRoom, roomSurfaces } from './manual.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -121,6 +122,12 @@ function act(action, arg) {
   else if (action === 'openings') pushState({ keepOpenings: !state.keepOpenings });
   else if (action === 'reroll') pushState({ variant: state.variant + 1 });
   else if (action === 'hide') panel.mesh.visible = false;
+  else if (action === 'manual') {
+    if (manual.room) return manual.clear();
+    manual.start();
+    panel.mesh.visible = false;
+    skin.group.visible = false; // the real floor and corners must be visible to mark them
+  }
   else if (action === 'keyboard') $('prompt').focus(); // raises the system keyboard in-headset
   else if (action === 'scan') {
     scanUsed = true; // the browser allows one room capture per session
@@ -139,7 +146,7 @@ function refreshUi() {
   $('brightness-value').textContent = `${Math.round(state.brightness * 100)}%`;
   $('openings').checked = state.keepOpenings;
   if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
-  panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag });
+  panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
 }
 
 function buildUi() {
@@ -181,11 +188,24 @@ const panel = new Panel(act);
 panel.mesh.visible = false;
 scene.add(panel.mesh);
 
+// Marking the room by hand, for when the system supplies no (or wrong) room data.
+const manual = new ManualRoom((event) => {
+  skin.group.visible = true;
+  if (session) panel.placeInFrontOf(camera);
+  if (event === 'done') report(`manual room: ${manual.corners.length} corners, height ${manual.height.toFixed(2)} m`);
+  refreshUi();
+});
+scene.add(manual.group);
+
 const raycaster = new THREE.Raycaster();
-function panelHit(controller) {
-  if (!panel.mesh.visible || !controller.visible) return null;
+function rayOf(controller) {
   raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
   raycaster.ray.direction.set(0, 0, -1).transformDirection(controller.matrixWorld);
+  return raycaster.ray;
+}
+function panelHit(controller) {
+  if (!panel.mesh.visible || !controller.visible) return null;
+  rayOf(controller);
   return raycaster.intersectObject(panel.mesh)[0] ?? null;
 }
 
@@ -198,11 +218,13 @@ const controllers = [0, 1].map((i) => {
   c.addEventListener('selectstart', () => {
     // Works for controllers (trigger) and tracked hands (pinch) alike. With the
     // panel hidden, any select brings it back — hands have no squeeze button.
+    if (manual.active) return manual.select(rayOf(c));
     if (!panel.mesh.visible) return panel.placeInFrontOf(camera);
     const hit = panelHit(c);
     if (hit) panel.click(hit.uv);
   });
   c.addEventListener('squeezestart', () => {
+    if (manual.active) return manual.cancel();
     if (panel.mesh.visible) panel.mesh.visible = false;
     else panel.placeInFrontOf(camera);
   });
@@ -238,6 +260,8 @@ async function enterAR() {
   session.addEventListener('end', () => {
     report('session ended');
     diag = '';
+    if (manual.active) manual.cancel();
+    manual.room = null; // marked in this session's coordinates, which do not persist
     session = null;
     canScan = false;
     panel.mesh.visible = false;
@@ -253,7 +277,10 @@ const FALLBACK_FLOOR = {
   id: 'fallback-floor', label: 'floor', version: 0, matrix: new THREE.Matrix4().toArray(),
   polygon: [{ x: -3, z: -3 }, { x: 3, z: -3 }, { x: 3, z: 3 }, { x: -3, z: 3 }],
 };
-const mockRoom = mockRoomSurfaces();
+// ?manual previews a hand-marked (L-shaped) room on the desktop instead of the mock room.
+const mockRoom = new URLSearchParams(location.search).has('manual')
+  ? roomSurfaces([[-2.5, -2], [2.5, -2], [2.5, 0.5], [0.5, 0.5], [0.5, 2], [-2.5, 2]].map(([x, z]) => ({ x, z })), 2.4)
+  : mockRoomSurfaces();
 const DEBUG_PANEL = new URLSearchParams(location.search).has('panel');
 
 /** e.g. "平面 6 · 网格 1 (wall×4 floor×1 table×1 couch×1)" — shown on the panel and logged. */
@@ -266,7 +293,10 @@ function describe(surfaces) {
 }
 
 function xrFrame(frame) {
-  const surfaces = xrSurfaces(frame, renderer.xr.getReferenceSpace());
+  const detected = xrSurfaces(frame, renderer.xr.getReferenceSpace());
+  // A hand-marked room overrides the system's planes until it is cleared.
+  const surfaces = manual.room ?? detected;
+  manual.update(camera, controllers.filter((c) => c.visible).map((c) => rayOf(c).clone()));
   // No room data (Space Setup not done, or permission denied): skin at least the
   // floor, and after a grace period offer to launch the system room scan.
   const empty = surfaces.length === 0;
