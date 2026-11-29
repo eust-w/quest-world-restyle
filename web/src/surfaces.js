@@ -22,20 +22,34 @@ export function kindOf(label, m) {
   return m[13] > 1.9 ? 'ceiling' : 'furniture';
 }
 
-export function planeGeometry(polygon) {
+/**
+ * A flat polygon; with `depth` > 0 it is extruded that far along local -Y, so a
+ * table-top plane becomes a block reaching the floor (its sides get skinned too).
+ */
+export function planeGeometry(polygon, depth = 0) {
   const pts = polygon.map((p) => new THREE.Vector2(p.x, p.z));
   if (pts.length > 1 && pts[0].distanceTo(pts.at(-1)) < 1e-4) pts.pop(); // XRPlane polygons are closed loops
-  const positions = [], uvs = [], normals = [];
-  for (const p of pts) {
-    positions.push(p.x, 0, p.y);
-    uvs.push(p.x, p.y);
-    normals.push(0, 1, 0);
+  const positions = [], uvs = [];
+  for (const tri of THREE.ShapeUtils.triangulateShape(pts, [])) {
+    for (const i of tri) {
+      positions.push(pts[i].x, 0, pts[i].y);
+      uvs.push(pts[i].x, pts[i].y);
+    }
+  }
+  if (depth > 0) {
+    let run = 0; // distance along the perimeter, so the texture wraps around the sides
+    pts.forEach((p, i) => {
+      const q = pts[(i + 1) % pts.length];
+      const next = run + p.distanceTo(q);
+      positions.push(p.x, 0, p.y, q.x, 0, q.y, q.x, -depth, q.y, p.x, 0, p.y, q.x, -depth, q.y, p.x, -depth, p.y);
+      uvs.push(run, 0, next, 0, next, -depth, run, 0, next, -depth, run, -depth);
+      run = next;
+    });
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geo.setIndex(THREE.ShapeUtils.triangulateShape(pts, []).flat());
+  geo.computeVertexNormals();
   return geo;
 }
 

@@ -25,7 +25,7 @@ export class Panel {
     this.mesh.renderOrder = 100;
     this.buttons = [];
     this.hoverKey = null;
-    this.model = { styles: [], state: {}, status: '', canScan: false };
+    this.model = { styles: [], state: {}, status: '', canScan: false, canType: false };
   }
 
   set(model) {
@@ -47,15 +47,17 @@ export class Panel {
   }
 
   #layout() {
-    const { styles, state, canScan } = this.model;
+    const { styles, state, canScan, canType } = this.model;
     const buttons = [];
     const cols = 4, gap = 14, bw = (W - 40 - gap * (cols - 1)) / cols, bh = 104;
     const items = [...styles];
     if (state.prompt) items.push({ id: 'custom', name: `自定义：${state.prompt}`, accent: '#ffffff' });
+    // The headset's system keyboard, where the browser supports it inside a session.
+    if (canType) items.push({ name: '输入提示词…', action: 'keyboard' });
     items.slice(0, 12).forEach((s, i) => {
       buttons.push({
         x: 20 + (i % cols) * (bw + gap), y: 96 + Math.floor(i / cols) * (bh + gap), w: bw, h: bh,
-        label: s.name, accent: s.accent, active: state.styleId === s.id, action: 'style', arg: s.id,
+        label: s.name, accent: s.accent, active: state.styleId === s.id, action: s.action ?? 'style', arg: s.id,
       });
     });
     const y = H - 156, h = 108;
@@ -108,7 +110,7 @@ export class Panel {
     ctx.textAlign = 'left';
     ctx.fillStyle = '#6f7890';
     ctx.font = `20px ${FONT}`;
-    ctx.fillText('扳机：选择   侧握键：呼出 / 收起面板', 28, H - 14);
+    ctx.fillText('扳机或手指捏合：选择     面板收起后，再按一次即可呼出', 28, H - 14);
     this.texture.needsUpdate = true;
   }
 

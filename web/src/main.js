@@ -103,6 +103,7 @@ function act(action, arg) {
   else if (action === 'openings') pushState({ keepOpenings: !state.keepOpenings });
   else if (action === 'reroll') pushState({ variant: state.variant + 1 });
   else if (action === 'hide') panel.mesh.visible = false;
+  else if (action === 'keyboard') $('prompt').focus(); // raises the system keyboard in-headset
   else if (action === 'scan') {
     scanUsed = true; // the browser allows one room capture per session
     session?.initiateRoomCapture?.().catch((err) => console.warn('room capture failed', err));
@@ -118,7 +119,7 @@ function refreshUi() {
   $('opacity-value').textContent = `${Math.round(state.opacity * 100)}%`;
   $('openings').checked = state.keepOpenings;
   if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
-  panel.set({ styles, state, status: statusText, canScan });
+  panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported) });
 }
 
 function buildUi() {
@@ -140,6 +141,8 @@ function buildUi() {
     e.preventDefault();
     applyPrompt();
   };
+  // In a session the keyboard is dismissed without a form submit, so apply on change.
+  $('prompt').onchange = () => session && applyPrompt();
   $('opacity').oninput = (e) => pushState({ opacity: Number(e.target.value) });
   $('openings').onchange = (e) => pushState({ keepOpenings: e.target.checked });
   $('reroll').onclick = () => act('reroll');
@@ -172,6 +175,9 @@ const controllers = [0, 1].map((i) => {
   ray.scale.z = 1.5;
   c.add(ray);
   c.addEventListener('selectstart', () => {
+    // Works for controllers (trigger) and tracked hands (pinch) alike. With the
+    // panel hidden, any select brings it back — hands have no squeeze button.
+    if (!panel.mesh.visible) return panel.placeInFrontOf(camera);
     const hit = panelHit(c);
     if (hit) panel.click(hit.uv);
   });
@@ -191,7 +197,7 @@ async function enterAR() {
   try {
     session = await navigator.xr.requestSession('immersive-ar', {
       requiredFeatures: ['local-floor'],
-      optionalFeatures: ['plane-detection', 'mesh-detection'],
+      optionalFeatures: ['plane-detection', 'mesh-detection', 'hand-tracking'],
     });
   } catch (err) {
     $('xr-note').textContent = `无法进入 AR：${err.message}`;
@@ -210,6 +216,7 @@ async function enterAR() {
     resize();
   });
   await renderer.xr.setSession(session);
+  refreshUi();
 }
 
 const FALLBACK_FLOOR = {
