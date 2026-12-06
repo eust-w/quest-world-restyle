@@ -94,6 +94,34 @@ export const startFakeImagesApi = (port = 0) => serve(port, async (req, url, jso
   return false;
 });
 
+/** Parse a multipart request the way a real transcription server would. */
+async function form(req) {
+  return new Request('http://x', { method: 'POST', headers: req.headers, body: req, duplex: 'half' }).formData();
+}
+
+/** Stand-in for a whisper.cpp server: "hears" the uploaded bytes as text, or always `reply`. */
+export const startFakeWhisper = (port = 0, reply = null) => serve(port, async (req, url, json, _res, calls) => {
+  if (url.pathname === '/inference' && req.method === 'POST') {
+    const f = await form(req);
+    const file = f.get('file');
+    calls.push({ name: file.name, type: file.type, size: file.size, language: f.get('language') });
+    return json({ text: reply ?? ` ${new TextDecoder().decode(await file.arrayBuffer()).trim()}。\n` });
+  }
+  return false;
+});
+
+/** Stand-in for an OpenAI-compatible /audio/transcriptions endpoint. */
+export const startFakeSpeechApi = (port = 0) => serve(port, async (req, url, json, res, calls) => {
+  if (url.pathname === '/v1/audio/transcriptions' && req.method === 'POST') {
+    const f = await form(req);
+    const file = f.get('file');
+    calls.push({ model: f.get('model'), name: file.name, authorization: req.headers.authorization });
+    if (req.headers.authorization !== 'Bearer test-key') return res.writeHead(401).end('bad key test-key');
+    return json({ text: new TextDecoder().decode(await file.arrayBuffer()).trim() });
+  }
+  return false;
+});
+
 if (import.meta.main) {
   const { url } = await startFakeA1111(7860);
   console.log(`Fake A1111 listening on ${url}`);

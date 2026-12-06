@@ -25,7 +25,7 @@ export class Panel {
     this.mesh.renderOrder = 100;
     this.buttons = [];
     this.hoverKey = null;
-    this.model = { styles: [], state: {}, target: 'all', status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
+    this.model = { styles: [], state: {}, target: 'all', voice: null, status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
   }
 
   set(model) {
@@ -55,6 +55,7 @@ export class Panel {
     if (state.prompt) items.push({ id: 'custom', name: `自定义：${state.prompt}`, accent: '#ffffff' });
     // The headset's system keyboard, where the browser supports it inside a session.
     if (canType) items.push({ name: '输入提示词…', action: 'keyboard' });
+    if (this.model.voice) items.push({ name: this.model.voice, action: 'voice' }); // label shows listening state
     items.slice(0, 12).forEach((s, i) => {
       buttons.push({
         x: 20 + (i % cols) * (bw + gap), y: 96 + Math.floor(i / cols) * (bh + gap), w: bw, h: bh,

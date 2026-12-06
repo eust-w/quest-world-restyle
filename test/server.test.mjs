@@ -5,7 +5,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startFakeA1111, startFakeComfy, startFakeImagesApi } from '../tools/fake-sd.mjs';
+import { startFakeA1111, startFakeComfy, startFakeImagesApi, startFakeWhisper, startFakeSpeechApi } from '../tools/fake-sd.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 let nextPort = 18080 + (process.pid % 500) * 4;
@@ -116,6 +116,50 @@ test('cloud API: paid generations are capped per hour, cache hits stay free', as
   assert.equal(await get('ceiling'), 429, 'the third paid image is refused');
   assert.equal(await get('wall'), 200, 'cached textures are still served');
   assert.equal(fake.calls.length, 2);
+});
+
+// The fake servers "hear" the uploaded bytes, so the audio here is just text.
+const say = (base, words, type = 'audio/webm;codecs=opus') =>
+  fetch(`${base}/api/transcribe`, { method: 'POST', headers: { 'content-type': type }, body: words.padEnd(120, ' ') });
+
+test('speech: a local whisper server turns a recording into a clean prompt', async (t) => {
+  const fake = await startFakeWhisper();
+  t.after(() => fake.server.close());
+  const base = await boot(t, { SD_URL: 'http://127.0.0.1:9', WHISPER_URL: fake.url, STT_LANGUAGE: 'zh' });
+  assert.equal((await (await fetch(`${base}/api/info`)).json()).speech, 'whisper');
+
+  const res = await say(base, '水下 珊瑚礁');
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).text, '水下 珊瑚礁', 'trimmed, trailing 。 dropped');
+  assert.deepEqual(fake.calls[0], { name: 'speech.webm', type: 'audio/webm', size: Buffer.byteLength('水下 珊瑚礁'.padEnd(120, ' ')), language: 'zh' });
+
+  assert.equal((await say(base, 'x', 'text/plain')).status, 415);
+  assert.equal((await fetch(`${base}/api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: 'x' })).status, 400);
+  const huge = await fetch(`${base}/api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: Buffer.alloc(4_100_000) })
+    .then((r) => r.status, () => 'reset');
+  assert.ok(huge === 413 || huge === 'reset', `oversized uploads are refused (${huge})`);
+});
+
+test('speech: cloud API with the shared key, capped per hour, key never leaked', async (t) => {
+  const fake = await startFakeSpeechApi();
+  t.after(() => fake.server.close());
+  const env = { SD_URL: 'http://127.0.0.1:9', IMAGE_API_URL: `${fake.url}/v1`, STT_API_MAX_PER_HOUR: '2' };
+  const base = await boot(t, { ...env, IMAGE_API_KEY: 'test-key' });
+  assert.equal((await (await fetch(`${base}/api/info`)).json()).speech, 'api');
+  const res = await say(base, 'ice cave', 'audio/mp4');
+  assert.deepEqual(await res.json(), { text: 'ice cave' });
+  assert.deepEqual(fake.calls[0], { model: 'whisper-1', name: 'speech.m4a', authorization: 'Bearer test-key' });
+  assert.equal((await say(base, 'two')).status, 200);
+  assert.equal((await say(base, 'three')).status, 429, 'paid transcriptions are capped');
+
+  const wrong = await boot(t, { ...env, IMAGE_API_KEY: 'wrong-key' });
+  const bad = await say(wrong, 'hello');
+  assert.equal(bad.status, 502);
+  assert.doesNotMatch(await bad.text(), /key/i, 'the upstream error body is not echoed');
+
+  const none = await boot(t, { SD_URL: 'http://127.0.0.1:9' });
+  assert.equal((await (await fetch(`${none}/api/info`)).json()).speech, null);
+  assert.equal((await say(none, 'hello')).status, 503);
 });
 
 test('API refuses cross-site requests and unexpected Host headers', async (t) => {

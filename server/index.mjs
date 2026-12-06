@@ -11,6 +11,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import * as sd from './sd.mjs';
+import * as stt from './stt.mjs';
 import { STYLES, SURFACE_KINDS, NEGATIVE_PROMPT, buildPrompt } from './styles.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -86,15 +87,22 @@ let queue = Promise.resolve(); // SD handles one job at a time
 
 // The cloud API costs money per image and this server is reachable by everything
 // on the LAN, so paid generations are capped. Cache hits and local SD are free.
-const API_MAX_PER_HOUR = Number(process.env.IMAGE_API_MAX_PER_HOUR ?? 80);
-const spent = [];
-function spendBudget() {
-  const cutoff = Date.now() - 3_600_000;
-  while (spent.length && spent[0] < cutoff) spent.shift();
-  if (spent.length >= API_MAX_PER_HOUR) return false;
-  spent.push(Date.now());
-  return true;
+/** A sliding one-hour budget: take() returns false once `max` uses are spent. */
+function hourlyBudget(max) {
+  const spent = [];
+  return {
+    max,
+    take() {
+      const cutoff = Date.now() - 3_600_000;
+      while (spent.length && spent[0] < cutoff) spent.shift();
+      if (spent.length >= max) return false;
+      spent.push(Date.now());
+      return true;
+    },
+  };
 }
+const imageBudget = hourlyBudget(Number(process.env.IMAGE_API_MAX_PER_HOUR ?? 80));
+const speechBudget = hourlyBudget(Number(process.env.STT_API_MAX_PER_HOUR ?? 60));
 const inflight = new Map();
 
 async function texture(query) {
@@ -117,8 +125,8 @@ async function texture(query) {
 
   const backend = await sd.detect();
   if (!backend) return { status: 503, error: 'no image backend reachable' };
-  if (backend.kind === 'api' && !inflight.has(key) && !spendBudget()) {
-    return { status: 429, error: `cloud generation limit reached (${API_MAX_PER_HOUR} images per hour)` };
+  if (backend.kind === 'api' && !inflight.has(key) && !imageBudget.take()) {
+    return { status: 429, error: `cloud generation limit reached (${imageBudget.max} images per hour)` };
   }
 
   if (!inflight.has(key)) {
@@ -190,12 +198,45 @@ async function readJson(req) {
   return JSON.parse(raw || '{}');
 }
 
+const MAX_AUDIO = 4_000_000; // ~4 min of opus; the client stops recording long before
+
+async function readBytes(req, max) {
+  if (Number(req.headers['content-length']) > max) throw Object.assign(new Error('audio too large'), { status: 413 });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > max) throw Object.assign(new Error('audio too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function speech(req) {
+  const mime = String(req.headers['content-type'] ?? '');
+  if (!mime.startsWith('audio/')) return { status: 415, error: 'expected an audio/* body' };
+  if (!stt.backend()) return { status: 503, error: 'no speech-to-text backend configured' };
+  const audio = await readBytes(req, MAX_AUDIO);
+  if (audio.length < 100) return { status: 400, error: 'empty recording' };
+  if (stt.backend() === 'api' && !speechBudget.take()) {
+    return { status: 429, error: `cloud transcription limit reached (${speechBudget.max} per hour)` };
+  }
+  try {
+    const text = await stt.transcribe(audio, mime);
+    console.log(`[stt:${stt.backend()}] ${text}`);
+    return { status: 200, text };
+  } catch (err) {
+    console.error(`[stt] ${err.message}`);
+    return { status: err.status ?? 502, error: err.message };
+  }
+}
+
 async function api(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
   if (route === 'GET /api/info') {
     const backend = await sd.detect();
     return send(res, 200, {
-      styles: STYLES, state, backend: backend?.kind ?? null,
+      styles: STYLES, state, backend: backend?.kind ?? null, speech: stt.backend(),
       questUrls: questUrls(),
     });
   }
@@ -215,6 +256,10 @@ async function api(req, res, url) {
     listeners.add(res);
     req.on('close', () => listeners.delete(res));
     return;
+  }
+  if (route === 'POST /api/transcribe') {
+    const out = await speech(req);
+    return send(res, out.status, out.status === 200 ? { text: out.text } : { error: out.error });
   }
   if (route === 'GET /api/texture') {
     const out = await texture(url.searchParams);
@@ -271,7 +316,7 @@ async function handler(req, res) {
     else if (req.method === 'GET') await serveStatic(res, url.pathname);
     else send(res, 405, 'method not allowed');
   } catch (err) {
-    if (!res.headersSent) send(res, 400, { error: err.message });
+    if (!res.headersSent) send(res, err.status ?? 400, { error: err.message });
     else res.end();
   }
 }

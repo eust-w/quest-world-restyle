@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Skin } from './skin.js';
 import { Panel } from './panel.js';
 import { xrSurfaces, mockRoomSurfaces } from './surfaces.js';
+import { Voice } from './voice.js';
 import { ManualRoom, roomSurfaces } from './manual.js';
 
 const $ = (id) => document.getElementById(id);
@@ -155,6 +156,7 @@ function act(action, arg) {
     skin.group.visible = false; // the real floor and corners must be visible to mark them
   }
   else if (action === 'keyboard') $('prompt').focus(); // raises the system keyboard in-headset
+  else if (action === 'voice') voice.toggle();
   else if (action === 'scan') {
     scanUsed = true; // the browser allows one room capture per session
     session?.initiateRoomCapture?.().catch((err) => console.warn('room capture failed', err));
@@ -175,7 +177,10 @@ function refreshUi() {
   $('openings').checked = state.keepOpenings;
   for (const box of $('surfaces').querySelectorAll('input')) box.checked = state.surfaces[box.value];
   if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
-  panel.set({ styles, state, target, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
+  $('voice').hidden = !voice.available;
+  $('voice').textContent = VOICE_LABEL[voice.phase];
+  $('voice-note').textContent = voice.note;
+  panel.set({ styles, state, target, status: voice.note || statusText, voice: voice.available ? VOICE_LABEL[voice.phase] : null, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
 }
 
 function buildUi() {
@@ -204,9 +209,22 @@ function buildUi() {
   $('surfaces').onchange = (e) => act('surface', e.target.value);
   $('openings').onchange = (e) => pushState({ keepOpenings: e.target.checked });
   $('reroll').onclick = () => act('reroll');
+  $('voice').onclick = () => act('voice');
   $('target').onchange = (e) => act('target', e.target.value);
   $('enter').onclick = enterAR;
 }
+
+const VOICE_LABEL = { idle: '🎤 说出风格', listening: '正在听…再按结束', transcribing: '识别中…' };
+const voice = new Voice({
+  onText(text) {
+    $('prompt').value = text;
+    applyPrompt();
+  },
+  onChange(v) {
+    if (v.note.startsWith('语音出错')) report(v.note);
+    refreshUi();
+  },
+});
 
 function applyPrompt() {
   const prompt = $('prompt').value.trim();
@@ -458,6 +476,7 @@ renderer.setAnimationLoop((_, frame) => {
 async function boot() {
   const info = await (await fetch('/api/info')).json();
   styles = info.styles;
+  voice.server = Boolean(info.speech);
   buildUi();
   applyState(info.state);
   $('quest-url').textContent = info.questUrls.join('  或  ') || '（未找到局域网地址）';

@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
+import { startFakeWhisper } from './fake-sd.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const RECORD = process.argv.includes('--record');
@@ -212,11 +213,17 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? '✔' : '✖'} ${name}${detail ? `  — ${detail}` : ''}`);
 }
 
+// A stand-in speech-to-text server: whatever the (fake) microphone picks up, it
+// "hears" this phrase, so the voice flow can be checked end to end.
+const SPOKEN = 'neon jellyfish forest';
+const whisper = await startFakeWhisper(0, `${SPOKEN}。`);
+
 const server = spawn(process.execPath, ['server/index.mjs'], {
   cwd: ROOT, stdio: 'ignore',
   env: {
     ...process.env, PORT, HTTPS_PORT: PORT + 1, CACHE_DIR: path.join(tmp, 'cache'),
     SD_URL: 'http://127.0.0.1:9', IMAGE_API_KEY: '', OPENAI_API_KEY: '', // offline: procedural textures only
+    WHISPER_URL: whisper.url,
   },
 });
 const base = `http://127.0.0.1:${PORT}`;
@@ -226,7 +233,8 @@ for (let i = 0; i < 50; i++) {
 }
 
 const browser = await chromium.launch({
-  channel: 'chrome', headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist'],
+  channel: 'chrome', headless: true, args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist',
+    '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'], // a synthetic microphone
 });
 const context = await browser.newContext({
   viewport: SIZE, ...(RECORD ? { recordVideo: { dir: tmp, size: SIZE } } : {}),
@@ -418,6 +426,19 @@ try {
   s = await snap();
   check('the typed prompt becomes the active custom style',
     s.state.styleId === 'custom' && s.state.prompt === 'underwater coral reef', `${s.state.styleId}: ${s.state.prompt}`);
+
+  await say('也可以直接说出想要的风格');
+  check('offers voice input when the computer has a speech backend', s.panel.buttons.includes('voice:'));
+  await drive('click', 'voice');
+  await page.waitForFunction(() => window.__sim.panel.model.voice?.startsWith('正在听'), null, { timeout: 5000 });
+  await pause(1500);
+  await drive('click', 'voice'); // second press ends the clip
+  await page.waitForFunction((p) => window.__sim.getState().prompt === p, SPOKEN, { timeout: 10_000 });
+  s = await snap();
+  check('a spoken prompt is transcribed on the computer and becomes the custom style',
+    s.state.styleId === 'custom' && s.state.prompt === SPOKEN && whisper.calls.length === 1 && whisper.calls[0].size > 1000,
+    `${s.state.prompt} · ${whisper.calls[0]?.type} ${whisper.calls[0]?.size} bytes`);
+  await pause(1200);
   // ---- 7. bare hands: pinch instead of trigger
   await say('放下手柄，徒手操作：手指捏合等同于扳机');
   await drive('useInput', 'hand');
@@ -517,6 +538,7 @@ const endedAt = Date.now();
 await context.close(); // finalises the video file
 await browser.close();
 server.kill();
+whisper.server.close();
 
 if (RECORD && enteredAt && results.every((r) => r.ok)) {
   const raw = await page.video().path();
