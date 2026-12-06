@@ -28,8 +28,10 @@
     #enter { width: 100%; padding: 14px; font-size: 17px; font-weight: 600; background: #2f6bff; }
     #enter:hover:not(:disabled) { background: #4a7fff; }
     #styles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    #styles button { border-bottom: 3px solid var(--accent, #666); text-align: left; }
-    #styles button.active { background: #2f6bff; }
+    #styles button { border-bottom: 3px solid var(--accent, #666); text-align: left; background-size: cover; background-position: center;
+      overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-shadow: 0 1px 3px #000; }
+    #styles button:hover:not(:disabled) { filter: brightness(1.25); }
+    #styles button.active { outline: 3px solid #4d86ff; outline-offset: -3px; }
     form { display: flex; gap: 8px; }
     input[type=text] { flex: 1; min-width: 0; padding: 10px 12px; background: #0e1018; outline: 1px solid #2a3044; }
     input[type=range] { width: 100%; }
@@ -68,6 +70,7 @@
     </label>
     <div id="styles"></div>
 
+    <p>最近用过的自定义风格会排在预设后面。</p>
     <h2>自定义风格（英文提示词效果更好）</h2>
     <form id="prompt-form">
       <input id="prompt" type="text" maxlength="300" placeholder="例如 underwater coral reef">

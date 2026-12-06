@@ -156,6 +156,7 @@ function installDriver() {
         offAxis: Math.atan2(gaze.x * toPanel.z - gaze.z * toPanel.x, gaze.x * toPanel.x + gaze.z * toPanel.z) * 180 / Math.PI,
         buttons: s.panel.buttons.filter((b) => !b.passive).map((b) => `${b.action}:${b.arg ?? ''}`),
         diag: s.panel.model.diag,
+        swatches: s.panel.buttons.filter((b) => b.swatch).length,
       },
       openingsAreHoles: openings.length > 0 && openings.every((e) => e.mesh.material === s.skin.hole),
       manual: { phase: s.manual.phase, corners: s.manual.corners.length, height: s.manual.height, surfaces: s.manual.room?.length ?? 0 },
@@ -226,6 +227,7 @@ const server = spawn(process.execPath, ['server/index.mjs'], {
     WHISPER_URL: whisper.url,
   },
 });
+process.on('exit', () => server.kill()); // never leave it running, even after a crash
 const base = `http://127.0.0.1:${PORT}`;
 for (let i = 0; i < 50; i++) {
   if (await fetch(`${base}/api/info`).then((r) => r.ok, () => false)) break;
@@ -438,6 +440,15 @@ try {
   check('a spoken prompt is transcribed on the computer and becomes the custom style',
     s.state.styleId === 'custom' && s.state.prompt === SPOKEN && whisper.calls.length === 1 && whisper.calls[0].size > 1000,
     `${s.state.prompt} · ${whisper.calls[0]?.type} ${whisper.calls[0]?.size} bytes`);
+  await pause(1200);
+
+  await say('用过的自定义风格会留在面板上，点一下就能换回来');
+  check('recent prompts are offered on the panel with style previews',
+    s.panel.buttons.includes('prompt:underwater coral reef') && s.panel.swatches >= 10, `${s.panel.swatches} tiles with previews`);
+  await drive('click', 'prompt', 'underwater coral reef');
+  s = await snap();
+  check('picking a recent prompt brings that style back without typing', s.state.styleId === 'custom' && s.state.prompt === 'underwater coral reef');
+  check('the panel shows the headset frame rate', /\d+ fps/.test(s.panel.diag), s.panel.diag);
   await pause(1200);
   // ---- 7. bare hands: pinch instead of trigger
   await say('放下手柄，徒手操作：手指捏合等同于扳机');

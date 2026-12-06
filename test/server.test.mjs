@@ -11,7 +11,7 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 let nextPort = 18080 + (process.pid % 500) * 4;
 
 /** Boot the real server against a given SD URL, with a throwaway texture cache. */
-async function boot(t, env) {
+async function boot(t, env, attempt = 0) {
   const port = (nextPort += 2);
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'restyle-cache-'));
   const child = spawn(process.execPath, ['server/index.mjs'], {
@@ -22,10 +22,19 @@ async function boot(t, env) {
     child.kill();
     fs.rmSync(cache, { recursive: true, force: true });
   });
+  let exited = false;
+  child.on('exit', () => { exited = true; });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) {
     try {
       await fetch(`${base}/api/info`);
+      await new Promise((r) => setTimeout(r, 50));
+      // If our server died (e.g. port taken by a leftover process) whatever answered
+      // is not the code under test: try another port.
+      if (exited) {
+        if (attempt < 5) return boot(t, env, attempt + 1);
+        throw new Error(`port ${port} is taken by another process`);
+      }
       return base;
     } catch {
       await new Promise((r) => setTimeout(r, 100));
@@ -214,14 +223,24 @@ test('shared state: validates patches and pushes them to listeners', async (t) =
   s = await post({ styleId: 'custom', prompt: 'coral reef' });
   assert.equal(s.styleId, 'custom');
 
-  s = await post({ styleId: 'ice', overrides: { wall: 'lava', floor: 'nope', sky: 'ice', ceiling: 'custom' } });
-  assert.deepEqual(s.overrides, { wall: 'lava', floor: null, ceiling: 'custom', furniture: null }, 'per-surface styles are validated');
+  s = await post({ styleId: 'ice', overrides: { wall: 'lava', floor: 'nope', sky: 'ice', ceiling: 'custom', furniture: 'prompt:  ' } });
+  assert.deepEqual(s.overrides, { wall: 'lava', floor: null, ceiling: 'prompt:coral reef', furniture: null },
+    'per-surface styles are validated; "custom" becomes the current prompt; empty prompts are dropped');
   s = await post({ prompt: '' });
-  assert.equal(s.overrides.ceiling, null, 'a custom override needs a prompt');
+  assert.equal(s.overrides.ceiling, 'prompt:coral reef', 'a prompt override keeps its own text');
   s = await post({ styleId: 'lava' });
   assert.equal(s.overrides.wall, null, 'an override equal to the main style is dropped');
-  s = await post({ overrides: { wall: null } });
-  assert.equal(s.overrides.wall, null);
+  s = await post({ styleId: 'custom', prompt: 'coral reef' });
+  assert.equal(s.overrides.ceiling, null, 'a prompt override equal to the main custom prompt is dropped');
+
+  s = await post({ prompt: '  lava   lamp ', overrides: { floor: 'prompt:Moss' } });
+  assert.deepEqual(s.recent, ['lava lamp', 'Moss', 'coral reef'], 'used prompts are remembered, newest first, tidied');
+  s = await post({ prompt: 'CORAL REEF' });
+  assert.deepEqual(s.recent, ['CORAL REEF', 'lava lamp', 'Moss'], 'no duplicates (case-insensitive)');
+  for (let i = 0; i < 8; i++) s = await post({ prompt: `p${i}` });
+  assert.equal(s.recent.length, 6, 'the list is capped');
+  s = await post({ recent: [] });
+  assert.deepEqual(s.recent, [], 'and can be cleared');
 });
 
 test('settings survive a server restart', async (t) => {

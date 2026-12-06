@@ -25,7 +25,7 @@ export class Panel {
     this.mesh.renderOrder = 100;
     this.buttons = [];
     this.hoverKey = null;
-    this.model = { styles: [], state: {}, target: 'all', voice: null, status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
+    this.model = { choices: [], shown: null, state: {}, target: 'all', voice: null, status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
   }
 
   set(model) {
@@ -47,19 +47,17 @@ export class Panel {
   }
 
   #layout() {
-    const { styles, state, target, canScan, canType, hasManualRoom } = this.model;
-    const shown = target === 'all' ? state.styleId : (state.overrides?.[target] ?? state.styleId);
+    const { choices, shown, state, target, canScan, canType, hasManualRoom } = this.model;
     const buttons = [];
-    const cols = 4, gap = 14, bw = (W - 40 - gap * (cols - 1)) / cols, bh = 104;
-    const items = [...styles];
-    if (state.prompt) items.push({ id: 'custom', name: `自定义：${state.prompt}`, accent: '#ffffff' });
+    const cols = 5, gap = 12, bw = (W - 40 - gap * (cols - 1)) / cols, bh = 104;
+    const items = choices.map((c) => ({ ...c, active: c.ref === shown }));
     // The headset's system keyboard, where the browser supports it inside a session.
     if (canType) items.push({ name: '输入提示词…', action: 'keyboard' });
     if (this.model.voice) items.push({ name: this.model.voice, action: 'voice' }); // label shows listening state
-    items.slice(0, 12).forEach((s, i) => {
+    items.slice(0, 15).forEach((c, i) => {
       buttons.push({
         x: 20 + (i % cols) * (bw + gap), y: 96 + Math.floor(i / cols) * (bh + gap), w: bw, h: bh,
-        label: s.name, accent: s.accent, active: shown === s.id, action: s.action ?? 'style', arg: s.id,
+        label: c.name, accent: c.accent, swatch: c.swatch, active: c.active, action: c.action, arg: c.arg ?? c.ref,
       });
     });
     const pct = (v) => `${Math.round((v ?? 1) * 100)}%`;
@@ -126,16 +124,35 @@ export class Panel {
     ctx.textAlign = 'center';
     for (const b of this.buttons) {
       const hovered = this.hoverKey === keyOf(b);
-      ctx.fillStyle = b.passive ? 'rgba(0,0,0,0)' : b.active ? '#2f6bff' : hovered ? '#3a4158' : '#232838';
-      ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 18); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 18);
+      if (b.swatch) {
+        // A preview of the style, darkened so the label stays readable.
+        ctx.save();
+        ctx.clip();
+        ctx.drawImage(b.swatch, b.x, b.y - (b.w - b.h) / 2, b.w, b.w);
+        ctx.fillStyle = hovered ? 'rgba(14,16,24,0.25)' : 'rgba(14,16,24,0.5)';
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.restore();
+        if (b.active) {
+          ctx.lineWidth = 7;
+          ctx.strokeStyle = '#4d86ff';
+          ctx.beginPath(); ctx.roundRect(b.x + 3.5, b.y + 3.5, b.w - 7, b.h - 7, 15); ctx.stroke();
+        }
+      } else {
+        ctx.fillStyle = b.passive ? 'rgba(0,0,0,0)' : b.active ? '#2f6bff' : hovered ? '#3a4158' : '#232838';
+        ctx.fill();
+      }
       if (b.accent) {
         ctx.fillStyle = b.accent;
         ctx.beginPath(); ctx.roundRect(b.x + 14, b.y + b.h - 18, b.w - 28, 6, 3); ctx.fill();
       }
       ctx.fillStyle = '#fff';
-      ctx.font = `${b.label.length === 1 ? 52 : 30}px ${FONT}`;
+      ctx.shadowColor = b.swatch ? 'rgba(0,0,0,0.8)' : 'transparent';
+      ctx.shadowBlur = b.swatch ? 6 : 0;
+      ctx.font = `${b.label.length === 1 ? 52 : b.swatch ? 28 : 30}px ${FONT}`;
       ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 - (b.accent ? 6 : 0), b.w - 20);
     }
+    ctx.shadowBlur = 0;
     ctx.textAlign = 'left';
     ctx.fillStyle = '#6f7890';
     ctx.font = `20px ${FONT}`;

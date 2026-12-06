@@ -4,6 +4,7 @@ import { Skin } from './skin.js';
 import { Panel } from './panel.js';
 import { xrSurfaces, mockRoomSurfaces } from './surfaces.js';
 import { Voice } from './voice.js';
+import { makeProcedural, customSurfaces, hashString } from './procedural.js';
 import { ManualRoom, roomSurfaces } from './manual.js';
 
 const $ = (id) => document.getElementById(id);
@@ -58,7 +59,7 @@ const ALL_SURFACES = { wall: true, floor: true, ceiling: true, furniture: true }
 const NO_OVERRIDES = { wall: null, floor: null, ceiling: null, furniture: null };
 let state = {
   styleId: null, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0,
-  surfaces: ALL_SURFACES, overrides: NO_OVERRIDES,
+  surfaces: ALL_SURFACES, overrides: NO_OVERRIDES, recent: [],
 };
 // Which surfaces the next style pick applies to: 'all' or one kind. Local to this
 // client (picking where to aim is not a shared setting; the result is).
@@ -83,19 +84,48 @@ const skin = new Skin(renderer, (s) => {
 });
 scene.add(skin.group);
 
-function resolveStyle(id, prompt) {
-  if (id === 'custom') return { id: `custom:${prompt}`, prompt };
-  return styles.find((x) => x.id === id) ?? styles[0];
+// A style reference ("ref") is a preset id or "prompt:<text>" for a custom prompt.
+const mainRef = () => (state.styleId === 'custom' ? `prompt:${state.prompt}` : state.styleId);
+/** The style shown on one kind of surface. */
+const styleOf = (kind) => state.overrides[kind] ?? mainRef();
+/** What the style picker highlights: the style of whatever the next pick applies to. */
+const shownRef = () => (target === 'all' ? mainRef() : styleOf(target));
+
+function resolveStyle(ref) {
+  if (ref?.startsWith('prompt:')) return { id: `custom:${ref.slice(7)}`, prompt: ref.slice(7) };
+  return styles.find((x) => x.id === ref) ?? styles[0];
 }
 
-/** The style id shown on one kind of surface. */
-const styleOf = (kind) => state.overrides[kind] ?? state.styleId;
+/** Small preview tile of a style (its procedural wall texture), cached per ref. */
+const swatches = new Map();
+function swatchOf(ref) {
+  if (!swatches.has(ref)) {
+    const style = resolveStyle(ref);
+    const full = makeProcedural(style.surfaces ?? customSurfaces(style.prompt), 'wall', style.accent, hashString(style.id));
+    const small = document.createElement('canvas');
+    small.width = small.height = 128;
+    small.getContext('2d').drawImage(full, 0, 0, 128, 128);
+    swatches.set(ref, small);
+  }
+  return swatches.get(ref);
+}
+
+/** The pickable styles: presets, then recent custom prompts (current one first). */
+function choices() {
+  const prompts = [...new Set([...(state.styleId === 'custom' ? [state.prompt] : []), ...state.recent])].slice(0, 4);
+  return [
+    ...styles.map((s) => ({ ref: s.id, name: s.name, accent: s.accent, action: 'style', arg: s.id })),
+    ...prompts.map((p) => ({ ref: `prompt:${p}`, name: p, accent: '#ffffff', action: 'prompt', arg: p })),
+  ].map((c) => ({ ...c, swatch: swatchOf(c.ref) }));
+}
 
 function applyState(next) {
-  state = { ...next, surfaces: { ...ALL_SURFACES, ...next.surfaces }, overrides: { ...NO_OVERRIDES, ...next.overrides } };
+  state = {
+    ...next, surfaces: { ...ALL_SURFACES, ...next.surfaces }, overrides: { ...NO_OVERRIDES, ...next.overrides }, recent: next.recent ?? [],
+  };
   skin.setEnabled(state.surfaces);
   if (styles.length) {
-    skin.setStyles(Object.fromEntries(Object.keys(ALL_SURFACES).map((kind) => [kind, resolveStyle(styleOf(kind), state.prompt)])), state.variant);
+    skin.setStyles(Object.fromEntries(Object.keys(ALL_SURFACES).map((kind) => [kind, resolveStyle(styleOf(kind))])), state.variant);
   }
   skin.setOpacity(next.opacity);
   sky.intensity = LIGHT.sky * next.brightness;
@@ -137,7 +167,13 @@ function act(action, arg) {
   if (action === 'style') {
     // "All" sets the main style and clears per-surface picks; a kind overrides just that kind.
     if (target === 'all') pushState({ styleId: arg, overrides: NO_OVERRIDES });
-    else pushState({ overrides: { ...state.overrides, [target]: arg === state.styleId ? null : arg } });
+    else pushState({ overrides: { ...state.overrides, [target]: arg === mainRef() ? null : arg } });
+  }
+  else if (action === 'prompt') {
+    const prompt = arg.replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (!prompt) return;
+    if (target === 'all') pushState({ prompt, styleId: 'custom', overrides: NO_OVERRIDES });
+    else pushState({ overrides: { ...state.overrides, [target]: `prompt:${prompt}` } });
   }
   else if (action === 'target') {
     target = arg;
@@ -167,8 +203,23 @@ function act(action, arg) {
 // ------------------------------------------------------------------- 2D page
 function refreshUi() {
   $('status').textContent = statusText;
-  const shown = target === 'all' ? state.styleId : styleOf(target);
-  for (const btn of $('styles').children) btn.classList.toggle('active', btn.dataset.id === shown);
+  const shown = shownRef();
+  const items = choices();
+  const box = $('styles');
+  if (box.dataset.refs !== items.map((c) => c.ref).join('\n')) { // rebuild only when the list changes
+    box.dataset.refs = items.map((c) => c.ref).join('\n');
+    box.replaceChildren(...items.map((c) => {
+      const btn = document.createElement('button');
+      btn.textContent = c.name;
+      btn.title = c.name;
+      btn.dataset.ref = c.ref;
+      btn.style.setProperty('--accent', c.accent);
+      btn.style.backgroundImage = `linear-gradient(rgba(14,16,24,.55), rgba(14,16,24,.55)), url(${c.swatch.toDataURL()})`;
+      btn.onclick = () => act(c.action, c.arg);
+      return btn;
+    }));
+  }
+  for (const btn of box.children) btn.classList.toggle('active', btn.dataset.ref === shown);
   $('target').value = target;
   $('opacity').value = state.opacity;
   $('opacity-value').textContent = `${Math.round(state.opacity * 100)}%`;
@@ -180,24 +231,10 @@ function refreshUi() {
   $('voice').hidden = !voice.available;
   $('voice').textContent = VOICE_LABEL[voice.phase];
   $('voice-note').textContent = voice.note;
-  panel.set({ styles, state, target, status: voice.note || statusText, voice: voice.available ? VOICE_LABEL[voice.phase] : null, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
+  panel.set({ diag: session && fps ? `${fps} fps · ${diag}` : diag, choices: items, shown, state, target, status: voice.note || statusText, voice: voice.available ? VOICE_LABEL[voice.phase] : null, canScan, canType: Boolean(session?.isSystemKeyboardSupported), hasManualRoom: Boolean(manual.room) });
 }
 
 function buildUi() {
-  for (const s of styles) {
-    const btn = document.createElement('button');
-    btn.textContent = s.name;
-    btn.dataset.id = s.id;
-    btn.style.setProperty('--accent', s.accent);
-    btn.onclick = () => act('style', s.id);
-    $('styles').appendChild(btn);
-  }
-  const custom = document.createElement('button');
-  custom.textContent = '自定义';
-  custom.dataset.id = 'custom';
-  custom.onclick = applyPrompt;
-  $('styles').appendChild(custom);
-
   $('prompt-form').onsubmit = (e) => {
     e.preventDefault();
     applyPrompt();
@@ -229,8 +266,7 @@ const voice = new Voice({
 function applyPrompt() {
   const prompt = $('prompt').value.trim();
   if (!prompt) return $('prompt').focus();
-  if (target === 'all') pushState({ prompt, styleId: 'custom', overrides: NO_OVERRIDES });
-  else pushState({ prompt, overrides: { ...state.overrides, [target]: 'custom' } });
+  act('prompt', prompt);
 }
 
 // ------------------------------------------------------------- in-headset UI
@@ -385,6 +421,7 @@ async function enterAR() {
   session.addEventListener('end', () => {
     report('session ended');
     diag = '';
+    fps = fpsSince = fpsFrames = 0;
     if (manual.active) manual.cancel();
     manual.room = null; // this session's coordinates are gone; restoreRoom() brings it back via its anchor
     roomAnchor = null;
@@ -455,6 +492,28 @@ function xrFrame(frame) {
   }
   const hits = controllers.map(panelHit).filter(Boolean).sort((a, b) => a.distance - b.distance);
   panel.pointer(hits[0]?.uv ?? null);
+  measureFps();
+}
+
+// Frame rate, shown on the panel and logged: Quest 2 runs at 72 Hz, and a lower
+// number here means the skin is too heavy for the headset.
+let fps = 0, fpsFrames = 0, fpsSince = 0, fpsReported = 0;
+function measureFps() {
+  const now = performance.now();
+  if (!fpsSince) fpsSince = now;
+  fpsFrames++;
+  if (now - fpsSince < 2000) return;
+  const value = Math.round(fpsFrames * 1000 / (now - fpsSince));
+  fpsFrames = 0;
+  fpsSince = now;
+  if (Math.abs(value - fps) >= 3) { // avoid redrawing the panel for noise
+    fps = value;
+    refreshUi();
+  }
+  if (now - fpsReported > 30_000) {
+    fpsReported = now;
+    report(`perf: ${value} fps`);
+  }
 }
 
 let lastTime = performance.now();

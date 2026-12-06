@@ -34,8 +34,11 @@ const MIME = {
 const DEFAULT_STATE = {
   styleId: STYLES[0].id, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0,
   surfaces: Object.fromEntries(SURFACE_KINDS.map((kind) => [kind, true])), // which kinds are skinned
-  overrides: Object.fromEntries(SURFACE_KINDS.map((kind) => [kind, null])), // per-kind style, null = follow styleId
+  // Per-kind style: a preset id or "prompt:<text>"; null = follow styleId.
+  overrides: Object.fromEntries(SURFACE_KINDS.map((kind) => [kind, null])),
+  recent: [], // recently used custom prompts, newest first (easier than typing again in the headset)
 };
+const MAX_RECENT = 6;
 const STATE_FILE = path.join(CACHE, 'state.json');
 const listeners = new Set();
 
@@ -44,21 +47,44 @@ function merge(base, patch) {
   const next = { ...base, surfaces: { ...base.surfaces }, overrides: { ...DEFAULT_STATE.overrides, ...base.overrides } };
   const isStyle = (id) => typeof id === 'string' && (id === 'custom' || STYLES.some((s) => s.id === id));
   if (isStyle(patch.styleId)) next.styleId = patch.styleId;
-  if (typeof patch.prompt === 'string') next.prompt = patch.prompt.slice(0, 300);
+  const cleanPrompt = (p) => (typeof p === 'string' ? p.replace(/\s+/g, ' ').trim().slice(0, 300) : '');
+  /** A valid override, normalised; undefined when invalid. */
+  const override = (o) => {
+    if (o === null) return null;
+    if (typeof o !== 'string') return undefined;
+    if (o === 'custom') return cleanPrompt(patch.prompt ?? next.prompt) ? `prompt:${cleanPrompt(patch.prompt ?? next.prompt)}` : null; // legacy form
+    if (o.startsWith('prompt:')) return cleanPrompt(o.slice(7)) ? `prompt:${cleanPrompt(o.slice(7))}` : null;
+    return STYLES.some((s) => s.id === o) ? o : undefined;
+  };
+  if (typeof patch.prompt === 'string') next.prompt = cleanPrompt(patch.prompt);
   if (Number.isFinite(patch.opacity)) next.opacity = Math.min(1, Math.max(0.1, patch.opacity));
   if (Number.isFinite(patch.brightness)) next.brightness = Math.min(1.5, Math.max(0.3, patch.brightness));
   if (typeof patch.keepOpenings === 'boolean') next.keepOpenings = patch.keepOpenings;
   if (Number.isInteger(patch.variant)) next.variant = Math.max(0, patch.variant);
   for (const kind of SURFACE_KINDS) {
     if (typeof patch.surfaces?.[kind] === 'boolean') next.surfaces[kind] = patch.surfaces[kind];
-    const o = patch.overrides?.[kind];
-    if (o === null || isStyle(o)) next.overrides[kind] = o;
+    const o = override(patch.overrides?.[kind]);
+    if (o !== undefined) next.overrides[kind] = o;
+    // Files saved before prompt overrides existed may still hold 'custom'.
+    if (next.overrides[kind] === 'custom') next.overrides[kind] = override('custom');
   }
   if (next.styleId === 'custom' && !next.prompt.trim()) next.styleId = base.styleId === 'custom' ? STYLES[0].id : base.styleId;
   for (const kind of SURFACE_KINDS) {
     const o = next.overrides[kind];
-    if ((o === 'custom' && !next.prompt.trim()) || o === next.styleId) next.overrides[kind] = null; // nothing to override
+    const same = o === next.styleId || (next.styleId === 'custom' && o === `prompt:${next.prompt.trim()}`);
+    if (same) next.overrides[kind] = null; // nothing to override
   }
+
+  // Remember custom prompts as they come into use.
+  let recent = Array.isArray(patch.recent) ? patch.recent : (base.recent ?? []); // replaceable, e.g. [] clears
+  recent = recent.map(cleanPrompt).filter(Boolean);
+  const used = [
+    ...SURFACE_KINDS.filter((kind) => next.overrides[kind]?.startsWith('prompt:') && next.overrides[kind] !== base.overrides?.[kind])
+      .map((kind) => next.overrides[kind].slice(7)),
+    ...(next.styleId === 'custom' && (next.prompt !== base.prompt || base.styleId !== 'custom') ? [next.prompt] : []),
+  ].map(cleanPrompt).filter(Boolean);
+  for (const p of used) recent = [p, ...recent.filter((r) => r.toLowerCase() !== p.toLowerCase())];
+  next.recent = recent.slice(0, MAX_RECENT);
   return next;
 }
 
