@@ -33,16 +33,16 @@ const MIME = {
 const DEFAULT_STATE = {
   styleId: STYLES[0].id, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0,
   surfaces: Object.fromEntries(SURFACE_KINDS.map((kind) => [kind, true])), // which kinds are skinned
+  overrides: Object.fromEntries(SURFACE_KINDS.map((kind) => [kind, null])), // per-kind style, null = follow styleId
 };
 const STATE_FILE = path.join(CACHE, 'state.json');
 const listeners = new Set();
 
 /** Apply the valid parts of an untrusted patch; everything else is ignored. */
 function merge(base, patch) {
-  const next = { ...base, surfaces: { ...base.surfaces } };
-  if (typeof patch.styleId === 'string' && (patch.styleId === 'custom' || STYLES.some((s) => s.id === patch.styleId))) {
-    next.styleId = patch.styleId;
-  }
+  const next = { ...base, surfaces: { ...base.surfaces }, overrides: { ...DEFAULT_STATE.overrides, ...base.overrides } };
+  const isStyle = (id) => typeof id === 'string' && (id === 'custom' || STYLES.some((s) => s.id === id));
+  if (isStyle(patch.styleId)) next.styleId = patch.styleId;
   if (typeof patch.prompt === 'string') next.prompt = patch.prompt.slice(0, 300);
   if (Number.isFinite(patch.opacity)) next.opacity = Math.min(1, Math.max(0.1, patch.opacity));
   if (Number.isFinite(patch.brightness)) next.brightness = Math.min(1.5, Math.max(0.3, patch.brightness));
@@ -50,8 +50,14 @@ function merge(base, patch) {
   if (Number.isInteger(patch.variant)) next.variant = Math.max(0, patch.variant);
   for (const kind of SURFACE_KINDS) {
     if (typeof patch.surfaces?.[kind] === 'boolean') next.surfaces[kind] = patch.surfaces[kind];
+    const o = patch.overrides?.[kind];
+    if (o === null || isStyle(o)) next.overrides[kind] = o;
   }
   if (next.styleId === 'custom' && !next.prompt.trim()) next.styleId = base.styleId === 'custom' ? STYLES[0].id : base.styleId;
+  for (const kind of SURFACE_KINDS) {
+    const o = next.overrides[kind];
+    if ((o === 'custom' && !next.prompt.trim()) || o === next.styleId) next.overrides[kind] = null; // nothing to override
+  }
   return next;
 }
 

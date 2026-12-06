@@ -169,6 +169,15 @@ test('shared state: validates patches and pushes them to listeners', async (t) =
   assert.equal(s.styleId, 'ice', 'custom needs a prompt');
   s = await post({ styleId: 'custom', prompt: 'coral reef' });
   assert.equal(s.styleId, 'custom');
+
+  s = await post({ styleId: 'ice', overrides: { wall: 'lava', floor: 'nope', sky: 'ice', ceiling: 'custom' } });
+  assert.deepEqual(s.overrides, { wall: 'lava', floor: null, ceiling: 'custom', furniture: null }, 'per-surface styles are validated');
+  s = await post({ prompt: '' });
+  assert.equal(s.overrides.ceiling, null, 'a custom override needs a prompt');
+  s = await post({ styleId: 'lava' });
+  assert.equal(s.overrides.wall, null, 'an override equal to the main style is dropped');
+  s = await post({ overrides: { wall: null } });
+  assert.equal(s.overrides.wall, null);
 });
 
 test('settings survive a server restart', async (t) => {

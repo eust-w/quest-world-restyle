@@ -54,9 +54,15 @@ resize();
 // ------------------------------------------------------------- state + skin
 let styles = [];
 const ALL_SURFACES = { wall: true, floor: true, ceiling: true, furniture: true };
-let state = { styleId: null, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0, surfaces: ALL_SURFACES };
+const NO_OVERRIDES = { wall: null, floor: null, ceiling: null, furniture: null };
+let state = {
+  styleId: null, prompt: '', opacity: 0.9, brightness: 1, keepOpenings: true, variant: 0,
+  surfaces: ALL_SURFACES, overrides: NO_OVERRIDES,
+};
+// Which surfaces the next style pick applies to: 'all' or one kind. Local to this
+// client (picking where to aim is not a shared setting; the result is).
+let target = 'all';
 let diag = '';
-let styleKey = null;
 let statusText = '';
 let session = null;
 let scanUsed = false;
@@ -76,18 +82,19 @@ const skin = new Skin(renderer, (s) => {
 });
 scene.add(skin.group);
 
-function resolveStyle(s) {
-  if (s.styleId === 'custom') return { id: `custom:${s.prompt}`, prompt: s.prompt };
-  return styles.find((x) => x.id === s.styleId) ?? styles[0];
+function resolveStyle(id, prompt) {
+  if (id === 'custom') return { id: `custom:${prompt}`, prompt };
+  return styles.find((x) => x.id === id) ?? styles[0];
 }
 
+/** The style id shown on one kind of surface. */
+const styleOf = (kind) => state.overrides[kind] ?? state.styleId;
+
 function applyState(next) {
-  state = { ...next, surfaces: { ...ALL_SURFACES, ...next.surfaces } };
+  state = { ...next, surfaces: { ...ALL_SURFACES, ...next.surfaces }, overrides: { ...NO_OVERRIDES, ...next.overrides } };
   skin.setEnabled(state.surfaces);
-  const key = `${next.styleId}|${next.styleId === 'custom' ? next.prompt : ''}|${next.variant}`;
-  if (key !== styleKey) {
-    styleKey = key;
-    skin.setStyle(resolveStyle(next), next.variant);
+  if (styles.length) {
+    skin.setStyles(Object.fromEntries(Object.keys(ALL_SURFACES).map((kind) => [kind, resolveStyle(styleOf(kind), state.prompt)])), state.variant);
   }
   skin.setOpacity(next.opacity);
   sky.intensity = LIGHT.sky * next.brightness;
@@ -126,7 +133,15 @@ addEventListener('error', (e) => report(`error: ${e.message} @ ${e.filename}:${e
 addEventListener('unhandledrejection', (e) => report(`unhandled rejection: ${e.reason?.stack ?? e.reason}`));
 
 function act(action, arg) {
-  if (action === 'style') pushState({ styleId: arg });
+  if (action === 'style') {
+    // "All" sets the main style and clears per-surface picks; a kind overrides just that kind.
+    if (target === 'all') pushState({ styleId: arg, overrides: NO_OVERRIDES });
+    else pushState({ overrides: { ...state.overrides, [target]: arg === state.styleId ? null : arg } });
+  }
+  else if (action === 'target') {
+    target = arg;
+    refreshUi();
+  }
   else if (action === 'opacity') pushState({ opacity: clamp(Math.round((state.opacity + arg) * 10) / 10, 0.1, 1) });
   else if (action === 'brightness') pushState({ brightness: clamp(Math.round((state.brightness + arg) * 10) / 10, 0.3, 1.5) });
   else if (action === 'surface') pushState({ surfaces: { ...state.surfaces, [arg]: !state.surfaces[arg] } });
@@ -150,7 +165,9 @@ function act(action, arg) {
 // ------------------------------------------------------------------- 2D page
 function refreshUi() {
   $('status').textContent = statusText;
-  for (const btn of $('styles').children) btn.classList.toggle('active', btn.dataset.id === state.styleId);
+  const shown = target === 'all' ? state.styleId : styleOf(target);
+  for (const btn of $('styles').children) btn.classList.toggle('active', btn.dataset.id === shown);
+  $('target').value = target;
   $('opacity').value = state.opacity;
   $('opacity-value').textContent = `${Math.round(state.opacity * 100)}%`;
   $('brightness').value = state.brightness;
@@ -158,7 +175,7 @@ function refreshUi() {
   $('openings').checked = state.keepOpenings;
   for (const box of $('surfaces').querySelectorAll('input')) box.checked = state.surfaces[box.value];
   if (document.activeElement !== $('prompt')) $('prompt').value = state.prompt;
-  panel.set({ styles, state, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
+  panel.set({ styles, state, target, status: statusText, canScan, canType: Boolean(session?.isSystemKeyboardSupported), diag, hasManualRoom: Boolean(manual.room) });
 }
 
 function buildUi() {
@@ -187,13 +204,15 @@ function buildUi() {
   $('surfaces').onchange = (e) => act('surface', e.target.value);
   $('openings').onchange = (e) => pushState({ keepOpenings: e.target.checked });
   $('reroll').onclick = () => act('reroll');
+  $('target').onchange = (e) => act('target', e.target.value);
   $('enter').onclick = enterAR;
 }
 
 function applyPrompt() {
   const prompt = $('prompt').value.trim();
   if (!prompt) return $('prompt').focus();
-  pushState({ prompt, styleId: 'custom' });
+  if (target === 'all') pushState({ prompt, styleId: 'custom', overrides: NO_OVERRIDES });
+  else pushState({ prompt, overrides: { ...state.overrides, [target]: 'custom' } });
 }
 
 // ------------------------------------------------------------- in-headset UI

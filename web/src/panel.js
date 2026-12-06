@@ -3,7 +3,7 @@
 
 import * as THREE from 'three';
 
-const W = 1024, H = 880;
+const W = 1024, H = 1000;
 const FONT = '"Noto Sans CJK SC", "PingFang SC", system-ui, sans-serif';
 
 const keyOf = (b) => (b && !b.passive ? `${b.action}:${b.arg}` : null);
@@ -25,7 +25,7 @@ export class Panel {
     this.mesh.renderOrder = 100;
     this.buttons = [];
     this.hoverKey = null;
-    this.model = { styles: [], state: {}, status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
+    this.model = { styles: [], state: {}, target: 'all', status: '', canScan: false, canType: false, hasManualRoom: false, diag: '' };
   }
 
   set(model) {
@@ -47,7 +47,8 @@ export class Panel {
   }
 
   #layout() {
-    const { styles, state, canScan, canType, hasManualRoom } = this.model;
+    const { styles, state, target, canScan, canType, hasManualRoom } = this.model;
+    const shown = target === 'all' ? state.styleId : (state.overrides?.[target] ?? state.styleId);
     const buttons = [];
     const cols = 4, gap = 14, bw = (W - 40 - gap * (cols - 1)) / cols, bh = 104;
     const items = [...styles];
@@ -57,16 +58,24 @@ export class Panel {
     items.slice(0, 12).forEach((s, i) => {
       buttons.push({
         x: 20 + (i % cols) * (bw + gap), y: 96 + Math.floor(i / cols) * (bh + gap), w: bw, h: bh,
-        label: s.name, accent: s.accent, active: state.styleId === s.id, action: s.action ?? 'style', arg: s.id,
+        label: s.name, accent: s.accent, active: shown === s.id, action: s.action ?? 'style', arg: s.id,
       });
     });
     const pct = (v) => `${Math.round((v ?? 1) * 100)}%`;
     const h = 108;
     const on = state.surfaces ?? {};
+    const KINDS = [['wall', '墙面'], ['floor', '地板'], ['ceiling', '天花板'], ['furniture', '家具']];
     const rows = [
+      [H - 516, [
+        { w: 190, label: '风格用于', passive: true },
+        { w: 130, label: '全部', action: 'target', arg: 'all', active: target === 'all' },
+        ...KINDS.map(([kind, label]) => ({
+          // a dot marks kinds that have their own style
+          w: 150, label: state.overrides?.[kind] ? `${label}•` : label, action: 'target', arg: kind, active: target === kind })),
+      ]],
       [H - 396, [
         { w: 190, label: '换皮范围', passive: true },
-        ...[['wall', '墙面'], ['floor', '地板'], ['ceiling', '天花板'], ['furniture', '家具']].map(([kind, label]) => (
+        ...KINDS.map(([kind, label]) => (
           { w: 180, label, action: 'surface', arg: kind, active: on[kind] !== false })),
       ]],
       [H - 276, [

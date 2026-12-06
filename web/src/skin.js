@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { kindOf, planeGeometry, meshGeometry } from './surfaces.js';
 import { makeProcedural, customSurfaces, hashString } from './procedural.js';
 import { makeSeamless } from './seamless.js';
+import { normalMapFrom } from './relief.js';
 
 export const KINDS = ['wall', 'floor', 'ceiling', 'furniture'];
 const TILE_METRES = { wall: 2, floor: 1.5, ceiling: 2, furniture: 0.8 };
@@ -38,7 +39,9 @@ export class Skin {
     this.opacity = 0.9;
     this.fade = 1;
     this.meshes = new Map(); // surface id -> { mesh, version, kind }
-    this.generation = 0;
+    this.keys = {}; // kind -> style+variant currently shown
+    this.generations = Object.fromEntries(KINDS.map((kind) => [kind, 0]));
+    this.progress = {}; // kind -> 'pending' | 'done' | error
   }
 
   /** Reconcile with this frame's surfaces: add, rebuild on change, move, remove. */
@@ -110,61 +113,81 @@ export class Skin {
     for (const mat of Object.values(this.materials)) mat.opacity = this.opacity * this.fade;
   }
 
-  #setTexture(kind, texture) {
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.setScalar(1 / TILE_METRES[kind]);
-    texture.anisotropy = this.anisotropy;
+  #setTexture(kind, texture, image, rowsUp) {
     const mat = this.materials[kind];
-    mat.map?.dispose();
-    mat.map = texture;
+    for (const [slot, tex] of [['map', texture], ['normalMap', new THREE.CanvasTexture(normalMapFrom(image, rowsUp))]]) {
+      if (slot === 'map') tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.setScalar(1 / TILE_METRES[kind]);
+      tex.anisotropy = this.anisotropy;
+      mat[slot]?.dispose();
+      mat[slot] = tex;
+    }
+    mat.normalMap.flipY = texture.flipY; // same row order as the colour texture
     mat.needsUpdate = true;
   }
 
   /**
-   * Apply a style: procedural textures right away, then AI textures from the
-   * server replace them one surface kind at a time as Stable Diffusion finishes.
-   * `style` = { id, prompt, accent?, surfaces? }.
+   * Apply a style per surface kind (`styles` = { wall: style, floor: style, ... },
+   * each `{ id, prompt, accent?, surfaces? }`). Kinds whose style and variant are
+   * unchanged are left alone. Each changed kind gets a procedural texture at once,
+   * then the AI texture from the server replaces it when it is ready.
    */
-  async setStyle(style, variant = 0) {
-    const generation = ++this.generation;
-    const surfaces = style.surfaces ?? customSurfaces(style.prompt);
-    for (const kind of KINDS) {
-      const canvas = makeProcedural(surfaces, kind, style.accent, hashString(style.id) + variant);
-      this.#setTexture(kind, new THREE.CanvasTexture(canvas));
+  setStyles(styles, variant = 0) {
+    const changed = KINDS.filter((kind) => this.keys[kind] !== `${styles[kind].id}|${variant}`);
+    if (!changed.length) return Promise.resolve();
+    for (const kind of changed) {
+      const style = styles[kind];
+      this.keys[kind] = `${style.id}|${variant}`;
+      const canvas = makeProcedural(style.surfaces ?? customSurfaces(style.prompt), kind, style.accent, hashString(style.id) + variant);
+      this.#setTexture(kind, new THREE.CanvasTexture(canvas), canvas, false);
+      this.progress[kind] = 'pending';
     }
     this.fade = 0;
+    this.#report();
+    return Promise.all(changed.map((kind) => this.#fetch(kind, styles[kind], variant, ++this.generations[kind])));
+  }
 
-    let done = 0, failed = null;
-    this.onStatus({ phase: 'generating', done, total: KINDS.length });
-    await Promise.all(KINDS.map(async (kind) => {
-      const q = new URLSearchParams({ surface: kind, variant });
-      if (style.surfaces) q.set('style', style.id);
-      else q.set('prompt', style.prompt);
-      try {
-        const res = await fetch(`/api/texture?${q}`);
-        if (!res.ok) throw Object.assign(new Error((await res.json()).error), { status: res.status });
-        const tileable = res.headers.get('x-tileable') === '1';
-        const bitmap = await createImageBitmap(await res.blob(), tileable ? { imageOrientation: 'flipY' } : {});
-        if (generation !== this.generation) return bitmap.close(); // a newer style won
-        let texture;
-        if (tileable) {
-          texture = new THREE.Texture(bitmap);
-          texture.flipY = false; // already flipped while decoding
-          texture.needsUpdate = true;
-        } else {
-          texture = new THREE.CanvasTexture(makeSeamless(bitmap));
-          bitmap.close();
-        }
-        this.#setTexture(kind, texture);
-        done++;
-        this.onStatus({ phase: 'generating', done, total: KINDS.length });
-      } catch (err) {
-        failed = err;
+  /** Convenience: one style everywhere. */
+  setStyle(style, variant = 0) {
+    return this.setStyles(Object.fromEntries(KINDS.map((kind) => [kind, style])), variant);
+  }
+
+  async #fetch(kind, style, variant, generation) {
+    const q = new URLSearchParams({ surface: kind, variant });
+    if (style.surfaces) q.set('style', style.id);
+    else q.set('prompt', style.prompt);
+    let result = 'done';
+    try {
+      const res = await fetch(`/api/texture?${q}`);
+      if (!res.ok) throw Object.assign(new Error((await res.json()).error), { status: res.status });
+      const tileable = res.headers.get('x-tileable') === '1';
+      const bitmap = await createImageBitmap(await res.blob(), tileable ? { imageOrientation: 'flipY' } : {});
+      if (generation !== this.generations[kind]) return bitmap.close(); // a newer style won
+      if (tileable) {
+        const texture = new THREE.Texture(bitmap);
+        texture.flipY = false; // already flipped while decoding
+        texture.needsUpdate = true;
+        this.#setTexture(kind, texture, bitmap, true);
+      } else {
+        const canvas = makeSeamless(bitmap);
+        bitmap.close();
+        this.#setTexture(kind, new THREE.CanvasTexture(canvas), canvas, false);
       }
-    }));
-    if (generation !== this.generation) return;
-    if (!failed) this.onStatus({ phase: 'ai' });
+    } catch (err) {
+      result = err;
+    }
+    if (generation !== this.generations[kind]) return;
+    this.progress[kind] = result;
+    this.#report();
+  }
+
+  #report() {
+    const states = Object.values(this.progress);
+    const pending = states.filter((p) => p === 'pending').length;
+    const failed = states.find((p) => p instanceof Error);
+    if (pending) this.onStatus({ phase: 'generating', done: states.length - pending, total: states.length });
+    else if (!failed) this.onStatus({ phase: 'ai' });
     else if (failed.status === 503) this.onStatus({ phase: 'offline' });
     else if (failed.status === 429) this.onStatus({ phase: 'limited' });
     else this.onStatus({ phase: 'error', message: failed.message });

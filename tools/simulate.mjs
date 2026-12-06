@@ -161,6 +161,16 @@ function installDriver() {
       focused: document.activeElement?.id ?? null,
       roomSaved: localStorage.getItem('restyle.manualRoom') !== null, roomAnchored: Boolean(s.getRoomAnchor()),
       inputs: [...(s.getSession()?.inputSources ?? [])].map((i) => `${i.handedness} ${i.hand ? 'hand' : 'controller'}`),
+      styleKeys: { ...s.skin.keys },
+      // How far each kind's normal map leans away from flat (0 = no relief at all).
+      relief: Object.fromEntries(Object.entries(s.skin.materials).map(([kind, mat]) => {
+        if (!mat.normalMap) return [kind, -1];
+        const ctx = mat.normalMap.image.getContext('2d');
+        const d = ctx.getImageData(0, 0, 64, 64).data;
+        let sum = 0;
+        for (let i = 0; i < d.length; i += 4) sum += Math.abs(d[i] - 128) + Math.abs(d[i + 1] - 128);
+        return [kind, Math.round(sum / (d.length / 4))];
+      })),
       // Mean brightness (0-255) of each kind's current texture: catches blank textures.
       luma: Object.fromEntries(Object.entries(s.skin.materials).map(([kind, mat]) => {
         const c = document.createElement('canvas');
@@ -285,6 +295,27 @@ try {
     await drive('look', 0, 0, 800);
     await drive('press', 'trigger');
   }
+
+  check('every surface kind has a relief (normal) map, textured ones visibly so',
+    Object.values(s.relief).every((v) => v >= 0) && Object.values(s.relief).filter((v) => v > 10).length >= 2, JSON.stringify(s.relief));
+
+  await say('也可以给单独的表面换风格：墙保持城堡，地板换成熔岩');
+  await drive('click', 'target', 'floor');
+  await drive('click', 'style', 'lava');
+  s = await snap();
+  check('a style picked for the floor only changes the floor',
+    s.state.styleId === 'castle' && s.state.overrides.floor === 'lava'
+      && s.styleKeys.floor.startsWith('lava|') && s.styleKeys.wall.startsWith('castle|'), JSON.stringify(s.styleKeys));
+  await drive('click', 'hide');
+  await drive('look', 0, -35, 900);
+  await pause(1100);
+  await drive('look', 0, 0, 700);
+  await drive('press', 'trigger');
+  await drive('click', 'target', 'all');
+  await drive('click', 'style', 'castle');
+  s = await snap();
+  check('picking a style for "all" clears per-surface styles',
+    Object.values(s.state.overrides).every((o) => o === null) && Object.values(s.styleKeys).every((k) => k.startsWith('castle|')), JSON.stringify(s.styleKeys));
 
   // ---- 4. coverage, openings
   await say('调低覆盖强度：真实房间从皮肤下面透出来');
@@ -498,7 +529,7 @@ if (RECORD && enteredAt && results.every((r) => r.ok)) {
     '-movflags', '+faststart', path.join(docs, 'demo.mp4'));
   // GitHub READMEs only autoplay images, so also make a sped-up GIF.
   ff('-i', path.join(docs, 'demo.mp4'), '-filter_complex',
-    '[0:v]setpts=PTS/2,fps=8,scale=560:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=bayer:bayer_scale=4',
+    '[0:v]setpts=PTS/2,fps=6,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=bayer:bayer_scale=4',
     path.join(docs, 'demo.gif'));
   for (const f of ['demo.mp4', 'demo.gif']) {
     console.log(`recorded docs/${f}  (${(fs.statSync(path.join(docs, f)).size / 1e6).toFixed(1)} MB)`);
